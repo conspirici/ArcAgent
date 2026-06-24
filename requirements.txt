@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+crawl4ai
+groq
+httpx
+apscheduler
+python-dotenv
+pandas
+openpyxl
