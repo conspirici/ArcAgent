@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import sqlite3
 import json
 import math
@@ -22,8 +23,12 @@ from groq import Groq
 from backend.logging_utils import get_logger
 from backend.settings import settings
 from backend.module2_store import (
+    _now,
     create_email_triage_run,
+    delete_crm_entity,
+    get_crm_entity,
     get_email_account,
+    get_email_draft,
     get_email_message,
     get_email_overview,
     list_crm_entities,
@@ -31,13 +36,19 @@ from backend.module2_store import (
     list_email_action_items,
     list_email_drafts,
     list_email_messages,
+    list_email_triage_runs,
     match_crm_entity,
     set_email_action_items,
     update_email_account,
+    update_email_action_item,
+    update_email_draft,
     update_email_triage_run,
     upsert_crm_entity,
     upsert_email_draft,
     upsert_email_message,
+    is_email_processed,
+    mark_email_processed,
+    check_and_increment_daily_llm_usage,
 )
 from backend.db import count_usage, log_usage
 
@@ -357,143 +368,136 @@ def _extract_json(raw_text: str) -> dict[str, Any] | None:
         return None
 
 
-def _build_prompt(record: EmailRecord, known_entity: dict[str, Any] | None, seed: dict[str, Any]) -> str:
-    entity_block = json.dumps(known_entity or {}, ensure_ascii=False, indent=2)
-    seed_block = json.dumps(seed, ensure_ascii=False, indent=2)
-    message_block = json.dumps(
-        {
-            "sender_email": record.sender_email,
-            "sender_name": record.sender_name,
-            "sender_domain": record.sender_domain,
-            "subject": record.subject,
-            "snippet": record.snippet,
-            "body_text": _clip(record.body_text or ""),
-            "body_html": _clip(record.body_html or "", 8000),
-            "received_at": record.received_at,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    return textwrap.dedent(
-        f"""
-        You are a strict email triage engine for a business operations system.
+CLASSIFICATION_SYSTEM_PROMPT = """You are a strict email triage bot. Analyze the email below.
+Output ONLY valid JSON with these exact keys:
+- "reply_needed": boolean (true if the sender expects a human response or action)
+- "category": "CLIENT" | "LEAD" | "VENDOR" | "INTERNAL" | "NOISE"
+- "confidence": number (0.0 to 1.0)
+- "summary": "one sentence summary"
+- "action_items": [{"task": "string", "priority": "medium", "due_hint": "string"}]
+- "questions_for_user": ["string"] (If you cannot answer the email without missing details from the user like specific dates or decisions, list the questions you need the user to answer. ONLY ask if absolutely necessary.)"""
 
-        Use only the evidence in the email. Do not hallucinate. If a field is unavailable, use null.
-        Return JSON only. No markdown. No extra commentary.
+DRAFTING_SYSTEM_PROMPT = """You are a professional operations assistant. Write a concise, warm, and helpful email reply.
+Rules:
+- Address the sender by name.
+- Acknowledge any action items explicitly.
+- Do NOT ask questions already answered in the email.
+- Do not add fake promises. If you lack specific details (like a date, link, or decision), use a placeholder like [Insert Date] or [Insert Link] so the user can fill it in later.
+- Keep it under 4 sentences unless complex."""
 
-        Allowed categories: CLIENT, LEAD, DISTRIBUTOR, VENDOR, INTERNAL, NOISE.
+def _call_groq_classification(record: EmailRecord) -> dict[str, Any] | None:
+    if not check_and_increment_daily_llm_usage(limit=1000):
+        logger.warning(f"Groq daily quota full. Skipping classification for {record.provider_message_id}")
+        return None
 
-        Known entity context:
-        {entity_block}
-
-        Heuristic seed:
-        {seed_block}
-
-        Email record:
-        {message_block}
-
-        Required JSON schema:
-        {json.dumps(EMAIL_STRICT_SCHEMA, indent=2)}
-
-        Output keys:
-        category, subcategory, confidence, summary, reply_needed, reply_subject, reply_body, action_items, notes
-        """
-    ).strip()
-
-
-def _normalize_triage_result(data: dict[str, Any], record: EmailRecord, seed: dict[str, Any], known_entity: dict[str, Any] | None) -> dict[str, Any]:
-    category = _normalize_category(data.get("category") or seed.get("category"))
-    reply_needed = bool(data.get("reply_needed", seed.get("reply_needed")))
-    summary = _clean_text(str(data.get("summary") or seed.get("summary") or _subject_text(record) or _body_text(record)[:240]))
-    confidence = data.get("confidence", seed.get("confidence", 0.5))
-    try:
-        confidence = float(confidence)
-    except Exception:
-        confidence = float(seed.get("confidence", 0.5))
-    action_items = data.get("action_items") if isinstance(data.get("action_items"), list) else seed.get("action_items", [])
-    normalized_items: list[dict[str, Any]] = []
-    for item in action_items or []:
-        if not isinstance(item, dict):
-            continue
-        task = str(item.get("task") or item.get("action") or item.get("text") or "").strip()
-        if not task:
-            continue
-        normalized_items.append(
-            {
-                "task": task,
-                "priority": str(item.get("priority") or "medium").strip().lower(),
-                "due_hint": item.get("due_hint") or item.get("due") or item.get("deadline"),
-            }
-        )
-    notes = _clean_text(str(data.get("notes") or seed.get("notes") or ""))
-    reply_subject = data.get("reply_subject") if data.get("reply_subject") is not None else seed.get("reply_subject")
-    reply_body = data.get("reply_body") if data.get("reply_body") is not None else seed.get("reply_body")
-    reply_body_html = data.get("reply_body_html") if data.get("reply_body_html") is not None else seed.get("reply_body_html")
-    if reply_needed and not reply_body:
-        draft = _build_fallback_draft(record, summary)
-        reply_subject = reply_subject or draft["reply_subject"]
-        reply_body = draft["reply_body"]
-        reply_body_html = draft["reply_body_html"]
-    return {
-        "category": category,
-        "subcategory": data.get("subcategory") or seed.get("subcategory"),
-        "confidence": confidence,
-        "summary": summary,
-        "reply_needed": reply_needed,
-        "reply_subject": reply_subject,
-        "reply_body": reply_body,
-        "reply_body_html": reply_body_html,
-        "action_items": normalized_items,
-        "notes": notes,
-        "matched_entity_id": seed.get("matched_entity_id") or (known_entity.get("id") if known_entity else None),
-        "matched_entity_kind": seed.get("matched_entity_kind") or (known_entity.get("kind") if known_entity else None),
-    }
-
-
-def _call_groq_for_triage(record: EmailRecord, known_entity: dict[str, Any] | None, seed: dict[str, Any]) -> dict[str, Any] | None:
-    model_name = settings.module2_triage_model
-    daily_cap = settings.groq_max_calls_per_day
-    since_iso = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
-    if count_usage("groq", since_iso=since_iso) >= daily_cap:
-        raise RuntimeError("Groq daily quota cap reached")
-
-    prompt = _build_prompt(record, known_entity, seed)
-    last_raw = ""
+    user_message = f"Sender: {record.sender_email}\nSubject: {record.subject}\nEmail: {record.body_text or record.snippet}"
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
-                log_usage("groq", model_name, kind="email_triage")
                 completion = client.chat.completions.create(
-                    model=model_name,
+                    model="openai/gpt-oss-20b",
                     messages=[
-                        {"role": "system", "content": "You output only valid JSON and nothing else."},
-                        {"role": "user", "content": prompt},
+                        {"role": "system", "content": CLASSIFICATION_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_message},
                     ],
-                    temperature=0,
-                    top_p=1,
-                    max_completion_tokens=2048,
+                    temperature=0.1,
                     response_format={"type": "json_object"},
+                    max_completion_tokens=1000
                 )
-                last_raw = completion.choices[0].message.content or ""
-                parsed = _extract_json(last_raw)
-                if parsed:
-                    return parsed
+                content = completion.choices[0].message.content or "{}"
+                return json.loads(content)
             except Exception as exc:
-                last_raw = str(exc)
-                if "429" in str(exc):
-                    break
-        logger.warning("Module 2 triage model failed", extra={"error": last_raw, "sender": record.sender_email, "subject": record.subject})
+                logger.warning(f"Groq classification attempt {attempt} failed: {exc}")
     return None
 
+def _call_groq_drafting(record: EmailRecord, summary: str, user_instructions: str | None = None) -> str | None:
+    if not check_and_increment_daily_llm_usage(limit=1000):
+        logger.warning(f"Groq daily quota full. Skipping drafting for {record.provider_message_id}")
+        return None
 
-def triage_email_record(record: EmailRecord, *, known_entity: dict[str, Any] | None = None) -> dict[str, Any]:
-    seed = _email_rule_score(record, known_entity=known_entity)
-    needs_model = seed["reply_needed"] or seed["category"] in {"CLIENT", "LEAD"} or seed["confidence"] < 0.8
-    if needs_model:
-        result = _call_groq_for_triage(record, known_entity, seed)
-        if result:
-            return _normalize_triage_result(result, record, seed, known_entity)
-    return _normalize_triage_result({}, record, seed, known_entity)
+    user_message = f"Sender: {record.sender_name or record.sender_email}\nContext from triage: {summary}\nOriginal Email: {record.body_text or record.snippet}"
+    if user_instructions:
+        user_message += f"\nUser Instructions for Reply: {user_instructions}"
+    user_message += "\nDraft:"
+    for _, client in _groq_clients():
+        for attempt in range(2):
+            try:
+                completion = client.chat.completions.create(
+                    model="llama-3.3-70b-versatile",
+                    messages=[
+                        {"role": "system", "content": DRAFTING_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_message},
+                    ],
+                    temperature=0.3,
+                    max_completion_tokens=1000
+                )
+                return completion.choices[0].message.content
+            except Exception as exc:
+                logger.warning(f"Groq drafting attempt {attempt} failed: {exc}")
+    return None
+
+def process_incoming_email(record: EmailRecord, known_entity: dict[str, Any] | None = None, user_instructions: str | None = None) -> dict[str, Any]:
+    # 1. FAST PATH (No AI Tokens)
+    if record.sender_domain and record.sender_domain in INTERNAL_DOMAINS:
+        return {"category": "INTERNAL", "reply_needed": False, "summary": record.subject, "confidence": 1.0, "action_items": []}
+    
+    text = _combined_text(record).lower()
+    if any(hint in text for hint in NOISE_HINTS) or "unsubscribe" in text:
+        return {"category": "NOISE", "reply_needed": False, "summary": record.subject, "confidence": 0.9, "action_items": []}
+
+    # 2. CLIENT FAST PATH TO DRAFTING
+    if known_entity and known_entity.get("kind") in {"CLIENT", "LEAD"}:
+        reply_needed = any(hint in text for hint in CLIENT_HINTS) or "?" in text or len(text) > 300
+        summary = _subject_text(record) or _body_text(record)[:240]
+        draft_body = None
+        if reply_needed:
+            draft_body = _call_groq_drafting(record, summary, user_instructions)
+        return {
+            "category": known_entity.get("kind"),
+            "reply_needed": reply_needed,
+            "summary": summary,
+            "confidence": 0.96,
+            "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
+            "ai_questions": [],
+            "reply_body": draft_body,
+            "reply_body_html": draft_body.replace("\n", "<br>") if draft_body else None,
+            "matched_entity_id": known_entity.get("id"),
+            "matched_entity_kind": known_entity.get("kind")
+        }
+
+    # 3. CLASSIFICATION STEP
+    classification = _call_groq_classification(record)
+    if not classification:
+        # Error fallback
+        return {"category": "NOISE", "status": "SKIPPED", "reply_needed": False, "summary": record.subject, "confidence": 0, "action_items": [], "ai_questions": []}
+
+    reply_needed = bool(classification.get("reply_needed", False))
+    confidence = float(classification.get("confidence", 0.5))
+    summary = str(classification.get("summary") or record.subject)
+    action_items = classification.get("action_items", [])
+    if not isinstance(action_items, list):
+        action_items = []
+        
+    questions_for_user = classification.get("questions_for_user", [])
+    if not isinstance(questions_for_user, list):
+        questions_for_user = []
+
+    # 4. DECISION GATE & DRAFTING STEP
+    draft_body = None
+    if reply_needed and (confidence >= 0.7 or user_instructions):
+        draft_body = _call_groq_drafting(record, summary, user_instructions)
+
+    return {
+        "category": _normalize_category(classification.get("category", "NOISE")),
+        "reply_needed": reply_needed,
+        "summary": summary,
+        "confidence": confidence,
+        "action_items": action_items,
+        "ai_questions": questions_for_user,
+        "reply_body": draft_body,
+        "reply_body_html": draft_body.replace("\n", "<br>") if draft_body else None
+    }
+
 
 def _record_from_mapping(account_id: int, raw: dict[str, Any]) -> EmailRecord:
     payload = raw.copy()
@@ -620,6 +624,7 @@ def _store_triaged_record(record: EmailRecord, triage: dict[str, Any]) -> dict[s
             "status": "TRIAGED" if triage["category"] != "NOISE" else "IGNORED",
             "ai_summary": triage.get("summary"),
             "ai_notes": triage.get("notes"),
+            "ai_questions": triage.get("ai_questions", []),
         },
     )
     action_items = set_email_action_items(message["id"], triage.get("action_items") or [])
@@ -634,7 +639,32 @@ def _store_triaged_record(record: EmailRecord, triage: dict[str, Any]) -> dict[s
             status="PENDING",
         )
         update_email_message_status(message["id"], "DRAFTED")
+        update_email_message_status(message["id"], "DRAFTED")
     return {"message": message, "action_items": action_items, "draft": draft}
+
+
+def refine_draft_with_ai(draft_text: str, user_instructions: str) -> str | None:
+    if not check_and_increment_daily_llm_usage(limit=1000):
+        logger.warning("Groq daily quota full. Skipping draft refinement.")
+        return None
+        
+    user_message = f"Current Draft:\n{draft_text}\n\nInstructions to improve/edit:\n{user_instructions}\n\nRewritten Draft:"
+    for _, client in _groq_clients():
+        for attempt in range(2):
+            try:
+                completion = client.chat.completions.create(
+                    model="llama-3.3-70b-versatile",
+                    messages=[
+                        {"role": "system", "content": "You are a professional operations assistant. Rewrite the provided email draft exactly according to the user's instructions. Output ONLY the email body text. Do not add any conversational filler like 'Here is the rewritten draft'."},
+                        {"role": "user", "content": user_message},
+                    ],
+                    temperature=0.3,
+                    max_completion_tokens=1000
+                )
+                return completion.choices[0].message.content
+            except Exception as exc:
+                logger.warning(f"Groq refine attempt {attempt} failed: {exc}")
+    return None
 
 
 def update_email_message_status(message_id: int, status: str) -> None:
@@ -658,18 +688,42 @@ def import_email_batch(account_id: int, messages: Iterable[dict[str, Any]], *, s
     drafted_count = 0
     classified_count = 0
     scanned_count = 0
+    max_received_ts = 0.0
     try:
         for raw in messages:
             scanned_count += 1
             record = _record_from_mapping(account_id, raw)
+            
+            # Record latest timestamp for sync cursor
+            if raw.get("internalDate"):
+                try:
+                    ts = float(raw["internalDate"]) / 1000.0
+                    if ts > max_received_ts:
+                        max_received_ts = ts
+                except (ValueError, TypeError):
+                    pass
+
+            # Deduplication Guard
+            if is_email_processed(record.provider_message_id):
+                continue
+                
             known_entity = match_crm_entity(sender_email=record.sender_email, sender_name=record.sender_name, sender_domain=record.sender_domain)
-            triage = triage_email_record(record, known_entity=known_entity)
+            triage = process_incoming_email(record, known_entity=known_entity)
+            if triage.get("status") == "SKIPPED":
+                continue
+                
             saved = _store_triaged_record(record, triage)
+            mark_email_processed(record.provider_message_id, account_id)
+            
             saved_messages.append(saved)
             classified_count += 1
             if saved.get("draft"):
                 drafted_count += 1
-        update_email_account(account_id, last_sync_at=_now(), sync_cursor=str(datetime.now(timezone.utc).timestamp()))
+                
+        # Update cursor
+        new_cursor = str(int(max_received_ts)) if max_received_ts > 0 else account.get("sync_cursor")
+        update_email_account(account_id, last_sync_at=_now(), sync_cursor=new_cursor)
+        
         update_email_triage_run(
             run["id"],
             status="success",
@@ -718,8 +772,14 @@ def fetch_recent_gmail_messages(account_id: int, *, limit: int = 50, lookback_ho
     if not account:
         raise RuntimeError("Email account not found")
     service = _load_gmail_service()
-    hours = max(1, int(lookback_hours or settings.module2_lookback_hours))
-    query = f"in:inbox newer_than:{max(1, math.ceil(hours / 24))}d"
+    
+    last_sync = account.get("sync_cursor")
+    if last_sync and last_sync.isdigit():
+        query = f"in:inbox after:{int(last_sync)}"
+    else:
+        hours = max(1, int(lookback_hours or settings.module2_lookback_hours))
+        query = f"in:inbox newer_than:{max(1, math.ceil(hours / 24))}d"
+        
     response = service.users().messages().list(userId="me", q=query, maxResults=min(max(limit, 1), 100)).execute()
     messages = response.get("messages") or []
     records: list[dict[str, Any]] = []
@@ -752,4 +812,121 @@ def sync_gmail_account(account_id: int, *, limit: int = 50, lookback_hours: int 
         raise RuntimeError("Email account is not configured for Gmail sync")
     messages = fetch_recent_gmail_messages(account_id, limit=limit, lookback_hours=lookback_hours)
     return import_email_batch(account_id, messages, source="gmail")
+
+
+def push_draft_to_gmail(draft_id: int) -> dict[str, Any]:
+    """Push a local draft to the Gmail Drafts folder.
+
+    Creates a new draft in Gmail via the API and stores the
+    ``provider_draft_id`` back in the database so we can track it.
+    """
+    draft = get_email_draft(draft_id)
+    if not draft:
+        raise RuntimeError("Draft not found")
+    message = get_email_message(draft["message_id"])
+    if not message:
+        raise RuntimeError("Parent email message not found")
+
+    service = _load_gmail_service()
+
+    # Build the RFC 2822 email message
+    email_msg = EmailMessage()
+    email_msg["To"] = message.get("sender_email") or ""
+    email_msg["Subject"] = draft.get("subject") or f"Re: {message.get('subject') or 'Follow-up'}"
+    if message.get("provider_message_id"):
+        email_msg["In-Reply-To"] = message["provider_message_id"]
+        email_msg["References"] = message["provider_message_id"]
+
+    if draft.get("body_html"):
+        email_msg.set_content(draft.get("body_text") or "")
+        email_msg.add_alternative(draft["body_html"], subtype="html")
+    else:
+        email_msg.set_content(draft.get("body_text") or "")
+
+    raw = base64.urlsafe_b64encode(email_msg.as_bytes()).decode("ascii")
+
+    body: dict[str, Any] = {"message": {"raw": raw}}
+    if message.get("thread_id"):
+        body["message"]["threadId"] = message["thread_id"]
+
+    # If we already pushed this draft before, update it; otherwise create new
+    if draft.get("provider_draft_id"):
+        result = service.users().drafts().update(
+            userId="me", id=draft["provider_draft_id"], body=body
+        ).execute()
+    else:
+        result = service.users().drafts().create(userId="me", body=body).execute()
+
+    provider_draft_id = result.get("id") or ""
+    update_email_draft(draft_id, provider_draft_id=provider_draft_id, status="APPROVED")
+    logger.info(
+        "Draft pushed to Gmail",
+        extra={"draft_id": draft_id, "provider_draft_id": provider_draft_id, "subject": draft.get("subject")},
+    )
+    return {"draft_id": draft_id, "provider_draft_id": provider_draft_id, "status": "APPROVED"}
+
+
+def send_gmail_draft(draft_id: int) -> dict[str, Any]:
+    """Send a draft via the Gmail API.
+
+    The draft must first be pushed to Gmail (i.e. have a ``provider_draft_id``).
+    If it hasn't been pushed yet, we push it first, then send.
+    """
+    draft = get_email_draft(draft_id)
+    if not draft:
+        raise RuntimeError("Draft not found")
+
+    # Ensure the draft exists in Gmail
+    if not draft.get("provider_draft_id"):
+        push_result = push_draft_to_gmail(draft_id)
+        provider_draft_id = push_result["provider_draft_id"]
+    else:
+        provider_draft_id = draft["provider_draft_id"]
+
+    service = _load_gmail_service()
+    result = service.users().drafts().send(
+        userId="me", body={"id": provider_draft_id}
+    ).execute()
+
+    sent_message_id = result.get("id") or ""
+    update_email_draft(draft_id, status="SENT")
+    update_email_message_status(draft["message_id"], "REPLIED")
+    logger.info(
+        "Draft sent via Gmail",
+        extra={"draft_id": draft_id, "sent_message_id": sent_message_id, "subject": draft.get("subject")},
+    )
+    return {"draft_id": draft_id, "sent_message_id": sent_message_id, "status": "SENT"}
+
+
+def retriage_messages(message_ids: list[int]) -> list[dict[str, Any]]:
+    """Re-run triage on a batch of existing messages."""
+    results: list[dict[str, Any]] = []
+    for message_id in message_ids:
+        message = get_email_message(message_id)
+        if not message:
+            results.append({"message_id": message_id, "error": "not found"})
+            continue
+        record = EmailRecord(
+            account_id=message["account_id"],
+            provider_message_id=message["provider_message_id"],
+            thread_id=message.get("thread_id"),
+            sender_email=message.get("sender_email"),
+            sender_name=message.get("sender_name"),
+            sender_domain=message.get("sender_domain"),
+            subject=message.get("subject"),
+            snippet=message.get("snippet"),
+            body_text=message.get("body_text"),
+            body_html=message.get("body_html"),
+            received_at=message.get("received_at"),
+            raw_json=message.get("raw_json") if isinstance(message.get("raw_json"), dict) else {},
+        )
+        known_entity = match_crm_entity(
+            sender_email=record.sender_email,
+            sender_name=record.sender_name,
+            sender_domain=record.sender_domain,
+        )
+        triage = triage_email_record(record, known_entity=known_entity)
+        saved = _store_triaged_record(record, triage)
+        results.append({"message_id": message_id, "category": triage["category"], "confidence": triage.get("confidence"), "reply_needed": triage.get("reply_needed")})
+    return results
 

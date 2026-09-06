@@ -1,0 +1,377 @@
+Software Requirements Specification
+Operations AI Agent
+Pipeline, Client Process & Reporting Automation
+Document Version 2.0
+Status: Draft for Development
+Prepared for: Development Team
+1. Introduction
+1.1 Purpose
+This Software Requirements Specification (SRS) defines the functional and non-functional requirements for the Operations AI Agent — a system that automates lead pipeline tracking, client process management, tier scoring, email triage, meeting preparation, and deliverable generation for a consulting and distribution operation. This document supersedes the earlier process outline and reflects a realistic, buildable scope.
+1.2 Scope
+The system consists of six modules operating against a single shared data model:
+Module 1 — E-Commerce Price & Stock Monitor (already implemented and in production use)
+Module 2 — Email Triage & Classification (already implemented and in production use)
+Module 3 — Pipeline & Client Process Tracker
+Module 4 — New Lead Classification
+Module 5 — Meeting Brief Generator
+Module 6 — Deliverable Generator
+Modules 1 and 2 are considered complete and stable. This SRS defines requirements for Modules 3 through 6 and for the orchestration layer that ties all six modules into a single daily run. Requirements for Modules 1 and 2 are documented at the interface level only — i.e., what data they must expose to the rest of the system — since their internal implementation is not being changed.
+1.3 Definitions & Acronyms
+Term
+Definition
+Lead
+A prospect tracked in the sales pipeline prior to becoming a client.
+Client
+A prospect that has signed and moved into the client process.
+Tier
+A 1–4 classification of a client's market progress, re-scored daily.
+Stage
+One of 8 positions in the sales pipeline (Section 3.3).
+Step
+One of 7 positions in the client process (Section 3.3).
+Digest
+The daily summary email/report produced by the system.
+SOP
+Standard Operating Procedure — the source process definition.
+1.4 References
+AI Client Review Agent — Standard Operating Procedure, v1.0 (source process definition)
+Existing Module 1 / Module 2 service interfaces (internal implementation reference)
+2. Overall Description
+2.1 Product Perspective
+The Operations AI Agent is an internal automation service, not a customer-facing product. It runs unattended on a daily schedule, reads from external systems (email, calendar), reasons over the data using an LLM, writes results to a shared database, and pushes summaries to email, a spreadsheet, and a task manager. A human always approves outbound client communication before it is sent.
+2.2 Product Functions (Summary)
+Module
+Function
+Status
+1
+Monitor e-commerce listings for price/stock changes
+Complete
+2
+Classify inbound email and draft replies for approval
+Complete
+3
+Track every lead's pipeline stage and every client's process step
+To build
+4
+Score and classify newly detected contacts
+To build
+5
+Generate a pre-meeting brief for upcoming client/lead meetings
+To build
+6
+Generate the document deliverable due at each client process step
+To build
+2.3 User Classes and Characteristics
+User Class
+Description
+Primary Interaction
+Operations Lead
+Owns the pipeline and client relationships; primary consumer of the daily digest.
+Reviews digest, approves drafts, approves outreach
+Team Member
+Assigned tasks from the pipeline/client process.
+Receives task digest, updates ClickUp tasks
+Developer
+Maintains and extends the system.
+Deploys modules, monitors error logs
+2.4 Operating Environment
+Backend service deployed on a Linux server (cloud VM or container)
+PostgreSQL as the primary data store, shared across all six modules
+Scheduled execution via server-side cron (not client-side scripting), triggering once daily at 07:00 local time
+Outbound integrations: Gmail API, Google Calendar API, Google Sheets API, Google Drive API, ClickUp API, Anthropic Claude API, Groq API
+2.5 Design & Implementation Constraints
+No client-facing communication may be sent automatically — every outbound email is saved as a draft pending human approval
+The system must not create duplicate tasks in ClickUp — it must check for an existing open task before creating a new one
+All 12 daily tasks must complete, in order, before the digest is sent; a single task failure must be logged and skipped rather than halting the run
+Modules 3–6 must reuse the data layer and AI routing layer already established by Modules 1 and 2 rather than introducing a second database or a second LLM integration path
+2.6 Assumptions and Dependencies
+Module 2's classification output (sender, category, thread) is available as a stable internal interface for Module 3 and Module 4 to consume
+A single Google Sheet and a single ClickUp list are designated as the system of record for cross-checking and human review
+Business rules (stage definitions, tier thresholds, overdue windows) are configuration data, not hard-coded logic, so they can be adjusted without a code change
+3. Functional Requirements
+3.1 Module 3 — Pipeline & Client Process Tracker
+Module 3 is the core state-tracking module. It owns two parallel tracks: the sales pipeline (8 stages) and the client process (7 steps), plus the days-in-stage / days-in-step clocks that drive every alert in the system.
+3.1.1 Pipeline Tracking
+ID
+Requirement
+Notes
+FR-3.1
+The system shall maintain one record per lead with its current pipeline stage (1–8).
+Stages: Referral/Sourcing, New Referral, Contacted, Qualified, Proposal Sent, Negotiation, Closed-Won, Closed-Lost.
+FR-3.2
+The system shall record the date a lead entered its current stage and compute days-in-stage daily.
+Used by the overdue/stall rules below.
+FR-3.3
+The system shall flag a lead STALLED if it has been in the same stage for more than 14 days with no logged activity.
+Activity = an inbound/outbound email matched via Module 2 or Module 4.
+FR-3.4
+The system shall flag a New Referral lead if no action has been taken within 48 hours.
+FR-3.5
+The system shall flag a Proposal Sent lead for follow-up if no reply is received within 5 days, and generate a follow-up draft for approval.
+Draft goes through Module 2's existing draft pipeline.
+FR-3.6
+The system shall flag a Negotiation lead if it exceeds 14 days in that stage.
+FR-3.7
+When a lead moves to Closed-Won, the system shall automatically create a Client Process record at Step 0 and assign Tier 1.
+FR-3.8
+When a lead moves to Closed-Lost, the system shall log the loss reason and set a 90-day reactivation reminder.
+3.1.2 Client Process Tracking
+ID
+Requirement
+Notes
+FR-3.9
+The system shall maintain one record per client with its current process step (0–7).
+Steps: Presentation, Onboarding, Reimbursement & Payment, Infrastructure Setup, Placement, Marketing, Expansion, Finished/Paused.
+FR-3.10
+The system shall enforce exactly one active step per client at all times.
+No client record may have a null or multiple active steps.
+FR-3.11
+The system shall compute days-in-step daily and flag a client when its step exceeds the configured overdue threshold for that step.
+Thresholds: 7 / 14 / 30 / 45 / 30 / ongoing days per step, held as configuration.
+FR-3.12
+The system shall block entry into Step 6 (Expansion) unless Steps 1–5 are marked complete.
+FR-3.13
+When a step is marked complete, the system shall generate the checklist/brief for the next step via Module 6.
+FR-3.14
+When a client is marked Paused, the system shall log the reason, set a 60-day check-in reminder, and suppress that client from weekly reports.
+3.1.3 Data Sync
+ID
+Requirement
+Notes
+FR-3.15
+The system shall push all pipeline and client-process records to the master Google Sheet once per daily run.
+Sheet tabs: Pipeline, Clients, E-Commerce Monitor.
+FR-3.16
+The system shall push one ClickUp task per flagged/overdue record, with assignee and priority set automatically, and shall not create a duplicate task for a record that already has an open task.
+Dedup check by lead/client ID + flag type.
+3.2 Module 4 — New Lead Classification
+Module 4 runs whenever Module 2 detects an email sender not already present in the client/lead database.
+ID
+Requirement
+Notes
+FR-4.1
+The system shall extract sender name, company, email domain, product type, market, and message intent from the triggering email.
+Extraction reuses Module 2's parsed email object.
+FR-4.2
+The system shall score the new contact using the 4-factor model (time in program, steps/stage completed, revenue activity, contact frequency) and assign an initial tier.
+See Section 4 for the scoring table.
+FR-4.3
+The system shall classify the lead as Warm, Cold, or Referral based on thread context (reply to outreach vs. inbound inquiry).
+FR-4.4
+The system shall assign an initial pipeline stage: Contacted if the message is a reply to prior outreach, New Referral if it is an unsolicited inbound inquiry.
+FR-4.5
+The system shall create the pipeline record and generate a one-page briefing card for the operations lead.
+FR-4.6
+The system shall alert the operations lead immediately if a new lead scores Tier 2 or above.
+High-priority fast path, independent of the daily digest.
+3.3 Module 5 — Meeting Brief Generator
+ID
+Requirement
+Notes
+FR-5.1
+The system shall read all calendar events for the next 7 days via the Calendar API.
+FR-5.2
+For any event whose attendee matches a known client or lead, the system shall generate a one-page brief 30 minutes before the meeting.
+Trigger is a scheduled check, not the daily 07:00 run alone.
+FR-5.3
+The brief shall include: current pipeline stage or client step, last contact date, open action items, and suggested talking points.
+Talking points are LLM-generated from recent thread history and current stage/step.
+FR-5.4
+The brief shall be delivered by email to the meeting organizer before the meeting start time.
+FR-5.5
+After the meeting, the system shall scan for a call summary or notes, extract action items, and push them to ClickUp.
+Notes source: a designated notes inbox or calendar event description field.
+3.4 Module 6 — Deliverable Generator
+ID
+Requirement
+Notes
+FR-6.1
+The system shall maintain one document template per client-process step (Steps 1–6).
+Onboarding packet, reimbursement memo, infrastructure checklist, distributor tracker, marketing brief, expansion roadmap.
+FR-6.2
+When a client completes a step, the system shall auto-generate the deliverable for the next step, populated with that client's data.
+Triggered by the FR-3.13 step-completion event.
+FR-6.3
+All generated deliverables shall be saved to the client's Google Drive folder and linked from the master tracking sheet.
+FR-6.4
+The system shall auto-generate a weekly status report for every active (non-paused) client every Monday.
+3.5 Tier Scoring (Cross-Module)
+Tier scoring is a shared service used by Modules 3 and 4. Every client is re-scored daily on four factors, each worth 0–3 points, for a total 0–12 score mapped to Tier 1–4.
+Factor
+0 pts
+1 pt
+2 pts
+3 pts
+Time in program
+0–30 days
+1–3 months
+3–12 months
+12+ months
+Steps completed (of 7)
+0–1
+2–3
+4–5
+6–7
+Revenue / deal activity
+No orders
+Samples only
+First orders
+Recurring orders
+Contact frequency (30d)
+0
+1–2
+3–5
+6+
+ID
+Requirement
+Notes
+FR-T.1
+Score 0–3 → Tier 1; 4–6 → Tier 2; 7–9 → Tier 3; 10–12 → Tier 4.
+FR-T.2
+The system shall re-score every client every morning and alert the team when a client's tier changes.
+3.6 Daily Orchestration
+ID
+Requirement
+Notes
+FR-O.1
+The system shall execute twelve tasks in a fixed order once daily at 07:00 local time: email scan, contact matching, new-lead classification, pipeline stage update, client-process check, tier re-scoring, dormant check, draft audit, e-commerce monitor run, calendar/meeting prep, data sync, digest delivery.
+Task list mirrors the source SOP's daily workflow.
+FR-O.2
+If any single task fails, the system shall log the error, skip that task, and continue the run rather than aborting.
+FR-O.3
+The system shall not send any external client-facing email without human approval; all replies are saved as Gmail drafts.
+FR-O.4
+The system shall flag Tier 4 clients and clients in Step 6 as highest priority in every output.
+3.7 Reporting Requirements
+Deliverable
+Recipient
+Content
+Delivery Time
+Daily email digest
+Operations lead
+Urgent items, new leads, dormant alerts, full action list, e-commerce anomalies
+07:15
+Team task digest
+Assigned team member
+Their tasks only, relevant client updates
+07:15
+Google Sheet update
+Master tracker
+Pipeline stages, client steps, tier scores, days-in-stage/step, e-commerce data
+07:10
+ClickUp task push
+Daily ops list
+One task per flagged item, assignee and priority set, due today if urgent
+07:11
+4. Data Requirements
+The following entities are new or extended for Modules 3–6, layered on top of the existing product and email tables owned by Modules 1 and 2.
+Entity
+Key Fields
+leads
+lead_id, company, contact_name, stage, stage_entered_at, source, owner
+clients
+client_id, company, current_step, step_entered_at, tier, tier_score, tier_changed_at, status (active/paused)
+proposals
+proposal_id, client_id, proposal_number (P1/P2/P3), sent_at, signed_at, status
+deliverables
+deliverable_id, client_id, step, generated_at, drive_link
+meetings
+meeting_id, calendar_event_id, attendee_ref (lead_id/client_id), brief_generated_at
+alerts
+alert_id, entity_type, entity_id, alert_type, raised_at, resolved_at, clickup_task_id
+5. External Interface Requirements
+Interface
+Purpose
+Notes
+Gmail API
+Read inbox, save/send drafts (Modules 2, 3, 4)
+OAuth 2.0; already integrated by Module 2
+Google Calendar API
+Read upcoming events (Module 5)
+New integration
+Google Sheets API
+Write master tracker (Module 3)
+New integration, reuses existing service account if present
+Google Drive API
+Store generated deliverables (Module 6)
+New integration
+ClickUp API
+Create/update ops tasks (Modules 3, 4, 5)
+New integration
+Claude API
+Classification, scoring, drafting, brief generation
+Primary reasoning engine for Modules 3–6
+Groq API
+High-volume/low-latency extraction
+Already integrated by Modules 1 and 2; reused where latency matters
+6. Non-Functional Requirements
+6.1 Performance
+The full 12-task daily run shall complete within 30 minutes under normal load (fewer than 200 active leads/clients).
+6.2 Reliability
+A failure in any one module shall not prevent the other eleven tasks from completing (FR-O.2).
+Every scheduled run shall be logged with start time, end time, per-task status, and error detail if any.
+6.3 Security
+OAuth tokens and API keys shall be stored as environment-level secrets, never committed to source control.
+No client-facing message is ever sent without an explicit human approval step.
+6.4 Maintainability
+Business rules — stage/step overdue thresholds, tier scoring weights, alert windows — shall be stored as configuration, not hard-coded, so operations changes do not require a code deployment.
+6.5 Auditability
+Every stage/step/tier change shall be timestamped and attributable to the run that produced it.
+7. Appendix — Source Process Tables
+Reproduced from the operating procedure for developer reference.
+7.1 Pipeline Stages
+#
+Stage
+AI Agent Does
+1
+Referral / Sourcing
+Log to database, score initial fit, flag for outreach approval
+2
+New Referral
+Set 48-hr timer, alert if no action taken
+3
+Contacted
+Start 7-day reply timer, draft follow-up if no reply
+4
+Qualified (Call Done)
+Log call date, update score, prepare proposal inputs
+5
+Proposal Sent
+Track days since sent, alert after 5 days with no reply
+6
+Negotiation
+Flag if negotiation exceeds 14 days, track open items
+7
+Closed — Won
+Trigger client-process onboarding, assign Tier 1
+8
+Closed — Lost
+Log reason, set 90-day reactivation reminder
+7.2 Client Process Steps
+#
+Step
+Overdue Threshold
+0
+Client Presentation
+—
+1
+Pre-Client Onboarding
+7 days
+2
+Reimbursement Strategy & Payment
+14 days
+3
+Infrastructure Setup
+30 days
+4
+Placement
+45 days
+5
+Marketing & Social Media Outreach
+30 days from placement
+6
+Expansion
+Ongoing — quarterly review
+7
+Finished / Paused
+—

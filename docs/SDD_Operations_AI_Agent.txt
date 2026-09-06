@@ -1,0 +1,243 @@
+Software Design Document
+Operations AI Agent
+Architecture, Module Design & Build Plan for Modules 3–6
+Document Version 2.0
+Companion to: SRS — Operations AI Agent v2.0
+1. Introduction
+1.1 Purpose
+This Software Design Document (SDD) describes the technical design of the Operations AI Agent: its layered architecture, the internal design of Modules 3 through 6, the shared database schema, the daily orchestration sequence, and the integration design for each external API. It is the design counterpart to the SRS and should be read alongside it.
+1.2 Design Goals
+Reuse the data layer and AI-routing layer already proven by Modules 1 and 2 — no second database, no second LLM integration path.
+Keep every module independently testable: each module reads and writes through the shared data layer only, never directly to another module's internal state.
+Make business rules (thresholds, tier weights, alert windows) configuration, not code, so operations changes don't require a redeploy.
+Fail soft: one module's error must never block the other eleven daily tasks or the digest delivery.
+2. System Architecture
+The system is organized as six layers. A single daily scheduler triggers an orchestration layer, which calls each of the six modules in a fixed order. All modules share one AI reasoning layer and one data layer, and all write their outward-facing results through a small set of external API integrations.
+2.1 Layer Responsibilities
+Layer
+Responsibility
+Scheduler
+Fires the daily run at 07:00 local time via server-side cron.
+Orchestration
+Executes the 12 daily tasks in order; isolates per-task failures; assembles the final digest.
+Module Services
+Six independently deployable services, one per module, each owning its own business logic.
+AI Reasoning
+Claude API for classification, scoring, drafting, and brief generation; Groq API for high-volume/low-latency extraction (reused from Modules 1–2).
+Data
+PostgreSQL — single shared schema across all six modules.
+External Integrations
+Gmail, Calendar, Sheets, Drive, and ClickUp APIs; each wrapped in a thin adapter so modules never call a third-party SDK directly.
+2.2 Why a Shared Data Layer
+Modules 3 and 4 both read and write lead/client state; Module 5 reads client state to build briefs; Module 6 reads client state to know which deliverable to generate. Routing all of this through one Postgres schema — rather than letting each module keep its own store — is what makes the daily orchestration in Section 5 possible without a fragile point-to-point integration between every pair of modules.
+3. Module Design
+3.1 Module 3 — Pipeline & Client Process Tracker
+3.1.1 Components
+StageEngine — evaluates every lead's current stage against the stage rules (FR-3.1–3.8) and produces stage-transition and stall events.
+StepEngine — evaluates every client's current step against the step rules (FR-3.9–3.14) and produces step-transition and overdue events.
+SyncWriter — pushes the current state of both engines to the Google Sheet and to ClickUp once per run.
+3.1.2 Data Flow
+On each run: StageEngine loads all non-terminal leads → computes days-in-stage → emits STALL / TIMER / FOLLOWUP events → StepEngine loads all active clients → computes days-in-step → emits OVERDUE events → both engines write updated stage/step and event rows to Postgres → SyncWriter reads the updated rows and pushes to Sheets + ClickUp.
+3.1.3 Key Rule Implementation Notes
+Stage/step overdue thresholds live in a `thresholds` config table, keyed by stage/step number — never hard-coded, per NFR in Section 6.4 of the SRS.
+A Closed-Won transition is the one place Module 3 writes to the clients table on behalf of the pipeline (creates the Step-0 record, assigns Tier 1) — this is the single hand-off point between the two tracks.
+3.2 Module 4 — New Lead Classification
+3.2.1 Components
+ContactMatcher — called by Module 2's classification step; checks sender email/domain against the leads and clients tables.
+LeadExtractor — pulls company, product type, market, and intent from the message using the Claude API.
+TierScorer — shared service (Section 3.5) also used by Module 3's daily re-score.
+3.2.2 Data Flow
+Module 2 classifies an inbound email → if ContactMatcher finds no existing record, LeadExtractor runs → TierScorer produces an initial score/tier → a new leads row is created with stage = Contacted or New Referral (FR-4.4) → a briefing card is generated → if tier ≥ 2, an immediate alert is sent (bypassing the daily digest).
+3.3 Module 5 — Meeting Brief Generator
+3.3.1 Components
+CalendarWatcher — polls the Calendar API on a short interval (independent of the 07:00 run) to catch meetings happening later the same day.
+BriefComposer — assembles current stage/step, last contact date, and open action items, then asks Claude for suggested talking points.
+NotesScanner — runs after a meeting's end time to look for notes and extract follow-up action items.
+3.3.2 Data Flow
+CalendarWatcher finds an event with an attendee matching a lead/client → BriefComposer reads that record plus its recent email thread → generates and emails the brief 30 minutes before the meeting → after the meeting, NotesScanner extracts action items and pushes them to ClickUp.
+3.4 Module 6 — Deliverable Generator
+3.4.1 Components
+TemplateStore — one template per client-process step (Steps 1–6), holding placeholders for client-specific fields.
+DocComposer — merges a client's record into the template for the step it just entered.
+DriveWriter — saves the composed document to the client's Drive folder and records the link.
+3.4.2 Data Flow
+Module 3's StepEngine emits a step-transition event → Module 6 selects the template for the new step → DocComposer merges client data → DriveWriter saves the file and writes the drive_link back to the deliverables table, which Module 3's SyncWriter then reflects in the tracking sheet.
+3.5 Shared Service — Tier Scorer
+A single scoring function used by both Module 3 (daily re-score of every client) and Module 4 (initial score of a new lead), so the 4-factor model is defined exactly once.
+score(client) = time_in_program_pts + steps_completed_pts
+              + revenue_activity_pts + contact_frequency_pts
+tier = 1 if score <= 3
+       2 if score <= 6
+       3 if score <= 9
+       4 otherwise
+4. Database Design
+Single PostgreSQL schema. Tables introduced for Modules 3–6 sit alongside the existing product and email tables from Modules 1–2; none of the existing tables are modified.
+Table
+Key Columns
+Written By
+leads
+lead_id PK, company, contact_name, stage, stage_entered_at, source, owner
+Module 4 (create), Module 3 (stage updates)
+clients
+client_id PK, company, current_step, step_entered_at, tier, tier_score, tier_changed_at, status
+Module 3 (create on Closed-Won, step/tier updates)
+proposals
+proposal_id PK, client_id FK, proposal_number, sent_at, signed_at, status
+Module 3
+deliverables
+deliverable_id PK, client_id FK, step, generated_at, drive_link
+Module 6
+meetings
+meeting_id PK, calendar_event_id, lead_or_client_id FK, brief_generated_at
+Module 5
+alerts
+alert_id PK, entity_type, entity_id, alert_type, raised_at, resolved_at, clickup_task_id
+Module 3, Module 4, Module 5
+thresholds
+key PK, value
+Configuration — seeded, not written by modules at runtime
+4.1 Entity Relationships
+leads.lead_id → clients.client_id on Closed-Won (a lead becomes a client; the pipeline row is retained for history).
+clients.client_id is the foreign key for proposals, deliverables, and meetings.
+alerts.entity_id is polymorphic (lead or client) and disambiguated by entity_type.
+5. Daily Orchestration Sequence
+The orchestration layer executes the following sequence once daily. Each step reads/writes only through the data layer described above; a failure in any one step is logged and skipped (FR-O.2).
+Time
+#
+Task
+Module
+07:00
+1
+Email scan — classify last 48h of inbound mail
+Module 2
+07:01
+2
+Contact matching — flag unrecognized senders
+Module 4
+07:02
+3
+New lead classification & initial tier score
+Module 4
+07:03
+4
+Pipeline stage update from reply/no-reply signals
+Module 3
+07:04
+5
+Client process step check & overdue flagging
+Module 3
+07:05
+6
+Tier re-scoring for every client
+Module 3 / shared scorer
+07:06
+7
+Dormant check (14d active / 30d monitoring)
+Module 3
+07:07
+8
+Draft audit — label SEND/HOLD/DELETE/REVIEW
+Module 2
+07:08
+9
+E-commerce price/stock monitor run
+Module 1
+07:09
+10
+Calendar pull & meeting brief prep (next 7 days)
+Module 5
+07:10
+11
+Data sync to master Google Sheet
+Module 3
+07:11
+12
+Digest delivery, ClickUp task push
+Orchestration
+Meeting briefs due within the next 30 minutes (FR-5.2) are handled by a separate short-interval check, since a 7-day-ahead pull at 07:00 alone would miss same-day timing precision.
+6. Integration Design
+Integration
+Auth
+Failure Handling
+Gmail API
+OAuth 2.0, reused from Module 2
+Retry once; on repeated failure, skip email-dependent tasks and log
+Calendar API
+OAuth 2.0, same Google Cloud project as Gmail
+Skip Module 5 for the run; do not block other tasks
+Sheets API
+Service account
+Retry once; on failure, hold the sync and retry on next run
+Drive API
+Service account
+On failure, leave deliverable generation pending and retry next run
+ClickUp API
+Personal API token
+Check for existing open task before create, to satisfy the no-duplicate-task constraint (FR-3.16)
+Claude API
+API key
+Used for classification, scoring rationale, drafting, and brief composition
+Groq API
+API key, reused from Modules 1–2
+Used only where Modules 1–2 already use it; not introduced for Modules 3–6
+7. Non-Functional Design Notes
+Every run writes a structured log row (start, end, per-task status) so failures in Section 5 are auditable without reading raw logs.
+Thresholds and tier weights live in the `thresholds` config table (Section 4) so they can be edited without a deploy.
+ClickUp task creation always checks for an existing open task keyed on (entity_id, alert_type) before creating a new one.
+No module calls a third-party SDK directly — each external integration in Section 6 is wrapped in a thin adapter, which keeps Modules 3–6 testable against a mock.
+8. Build Plan & Timeline
+Modules 1 and 2 are complete. The remaining work is Modules 3 through 6 plus the orchestration layer that ties all six together. The plan below sequences that work realistically, accounting for the shared data model that must land before any of the four remaining modules can be built.
+8.1 Phase Breakdown
+Phase
+Duration
+Depends On
+Exit Criteria
+Foundation & shared data model
+1 week
+—
+leads/clients/proposals/deliverables/meetings/alerts/thresholds tables migrated and seeded
+Module 3 — Pipeline & Client Tracker
+3 weeks
+Foundation
+Stage/step engines pass rule tests (Section 3.1); Sheet + ClickUp sync verified
+Module 4 — Lead Classification
+2 weeks
+Foundation, Module 3 tables
+New-sender flow creates correct stage + tier on 20 sample threads
+Email-to-pipeline signal integration
+1 week
+Modules 3 & 4
+Module 2's classification reliably drives Module 3 stage transitions
+Module 5 — Meeting Brief Generator
+2 weeks
+Foundation
+Brief generated and emailed for a real calendar event in staging
+Module 6 — Deliverable Generator
+2 weeks
+Module 3 step events
+Step-transition event produces a correctly populated Drive document
+Daily orchestration & digest assembly
+1.5 weeks
+All modules above
+All 12 tasks run in order end-to-end in staging
+QA, parallel run & validation
+2 weeks
+Orchestration
+5 consecutive clean daily runs matching manual process output
+Go-live & monitoring handoff
+1 week
+QA sign-off
+Manual daily process decommissioned; on-call runbook delivered
+8.2 Critical Path
+Foundation → Module 3 → Email-to-pipeline integration → Orchestration → QA → Go-live is the critical path. Module 4 and Module 5 have slack against this path; Module 6 depends on Module 3's step events landing but can be built in parallel with Module 4 and Module 5 once Foundation is done.
+9. Risks & Mitigations
+Risk
+Mitigation
+Overdue thresholds hard-coded during Module 3 build, requiring redeploys later
+Enforce the `thresholds` config table from day one (Section 4); reject PRs that hard-code a day count
+ClickUp duplicate tasks on retried runs
+Dedup check (entity_id, alert_type) is a unit-tested requirement, not an afterthought (FR-3.16)
+Module 5's 30-minutes-before timing missed by a once-daily scheduler
+Separate short-interval CalendarWatcher, not folded into the 07:00 run
+Google/ClickUp API outage blocking the whole run
+Per-task isolation (FR-O.2); a Sheets or ClickUp outage skips only that task

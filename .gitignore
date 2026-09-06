@@ -28,7 +28,9 @@ coverage.xml
 *.pem
 *.key
 credentials.json
+client_secret*.json
 token.json
+gmail_token.json
 service-account*.json
 
 # ─── Database (local development) ─────────────────────────────────────────────
@@ -73,3 +75,14 @@ logs/
 
 # ─── Crawl4ai cache ──────────────────────────────────────────────────────────
 .crawl4ai/
+
+# ─── Output artifacts ─────────────────────────────────────────────────────────
+output/
+temp_dom_ipc.txt
+agent_output.json
+leads_output.csv
+login_texts.txt
+inputs.txt
+
+# ─── Legacy ───────────────────────────────────────────────────────────────────
+legacy/

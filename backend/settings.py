@@ -14,7 +14,8 @@ load_dotenv(BASE_DIR / ".env")
 class Settings(BaseModel):
     app_name: str = "ArcAgent"
     base_dir: Path = BASE_DIR
-    db_path: Path = BASE_DIR / "arcagent.sqlite3"
+    database_url: str = "postgresql://arcagent:arcpassword@localhost:5432/arcagent"
+    redis_url: str = "redis://localhost:6379/0"
     web_dir: Path = BASE_DIR / "web"
     frontend_dir: Path = BASE_DIR / "frontend"
 
@@ -28,6 +29,9 @@ class Settings(BaseModel):
     google_service_account_json: Path | None = None
     google_sheet_id: str | None = None
     super_admin_email: str | None = None
+
+    firebase_service_account_json: Path | None = None
+    firebase_project_id: str | None = None
 
     gmail_client_secret_json: Path | None = None
     gmail_token_json: Path | None = None
@@ -118,7 +122,8 @@ def load_settings() -> Settings:
     payload = {
         "app_name": os.getenv("APP_NAME", "ArcAgent"),
         "base_dir": BASE_DIR,
-        "db_path": _env_path("ARCAGENT_DB_PATH") or (BASE_DIR / "arcagent.sqlite3"),
+        "database_url": os.getenv("DATABASE_URL", "postgresql://arcagent:arcpassword@localhost:5432/arcagent"),
+        "redis_url": os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         "web_dir": BASE_DIR / "web",
         "frontend_dir": BASE_DIR / "frontend",
         "groq_api_key": os.getenv("GROQ_API_KEY"),
