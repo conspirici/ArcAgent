@@ -17,10 +17,11 @@ ArcAgent is a full-stack, AI-native operating system designed to replace repetit
 At its core, a **FastAPI & PostgreSQL** backend (with Celery workers for scheduled jobs and crawl4ai/Groq-based extraction) manages state and automation, and a **Next.js** dashboard provides human-in-the-loop oversight.
 
 ### Key Features
-- **Autonomous Swarm Extraction** — Multi-agent system that autonomously discovers, navigates, and extracts structured product/competitor data without brittle DOM selectors.
-- **AI Email Triage** — Reads, classifies, and drafts responses to inbound emails based on priority and context, pausing for human approval.
-- **Enterprise-Grade Stack** — Fully migrated to PostgreSQL with Alembic migrations, dropping legacy SQLite constraints.
-- **Human-in-the-Loop Dashboard** — Clean, Miller/Hick's Law optimized UI for reviewing AI drafts and actions before they are executed.
+- **Competitor Intelligence** — Tiered extraction (Shopify JSON → JSON-LD → browser render → Groq LLM) with price/stock/variant change detection, history, and Excel / Google Sheets export.
+- **AI Email Triage** — Classifies inbound Gmail, drafts replies, and routes to Review / Send / Hold / Delete with human approval.
+- **Pipeline, Leads & Meetings** — Staged Lead/Client CRM, auto lead intake and tier scoring, ClickUp + Google Sheets sync, pre-meeting briefs, and deliverable generation.
+- **Daily Orchestration** — Celery beat runs the full daily sequence (email scan, stage advance, overdue sync, re-score, dormant check, digest) plus calendar, hold-reminder and weekly jobs.
+- **Human-in-the-Loop Dashboard** — Next.js UI with Firebase sign-in, notifications and an allowlist; AI output is reviewed before anything is sent.
 
 ---
 
@@ -32,14 +33,17 @@ The codebase has been meticulously structured into a multi-package, enterprise-r
 ArcAgent/
 ├── backend/            # FastAPI REST API
 │   ├── models.py          # SQLAlchemy ORM definitions
-│   ├── db.py              # PostgreSQL connection & pooling
-│   └── *_api.py           # API route handlers
+│   ├── db.py              # Engine/session + Module 1 data access
+│   ├── tasks.py           # Celery tasks (daily orchestration, watchers)
+│   ├── *_api.py           # Route handlers (email, setup/CRM, notifications)
+│   └── *_service.py       # Integrations (ClickUp, Sheets, Calendar, digest)
 ├── web/                # Next.js Frontend App
 │   ├── app/               # App Router pages and layouts
 │   └── components/        # Reusable UI components
 ├── db/                 # Alembic database migrations
 ├── config/             # Secure credentials (gitignored)
-├── docs/               # System documentation (SRS, SDD)
+├── tests/              # pytest suite (needs Postgres)
+├── docs/               # SRS, SDD, per-module plans, gap-closure audit
 └── archive/            # Reference-only code, not used or deployed
 ```
 
@@ -47,20 +51,30 @@ ArcAgent/
 
 | Layer | Technology | Purpose |
 |-------|-----------|---------|
-| **Frontend** | Next.js 15, React 19, Tailwind CSS | High-performance, clean UI for human-in-the-loop oversight. |
-| **Backend API** | FastAPI, Pydantic | Asynchronous REST layer, data validation, background task scheduling. |
+| **Frontend** | Next.js (App Router), React, plain CSS | Human-in-the-loop dashboard. |
+| **Backend API** | FastAPI, Pydantic, Firebase Auth | REST layer, validation, auth. |
 | **Database** | PostgreSQL, SQLAlchemy, Alembic | ACID-compliant relational data storage and schema migrations. |
-| **AI Engine** | Swarm Architecture, asyncio | Asynchronous multi-agent control plane for complex reasoning tasks. |
+| **Jobs** | Celery + Redis | Scheduled orchestration and background extraction. |
 | **Inference** | Groq API, Llama 3.3 70B | High-speed LLM inference for classification, drafting, and extraction. |
 
 ---
 
 ## Modules
 
-ArcAgent is built around distinct operational modules, designed to be deployed and scaled independently.
+All six modules are implemented. The SRS/SDD compliance audit is closed (see `docs/gap_closure_plan.md`).
 
 | # | Module | Status | Description |
 |---|--------|--------|-------------|
+| 1 | **Competitor Intelligence** | ✅ Implemented | Crawls e-commerce sites, extracts pricing/stock, detects changes, exports to Excel/Google Sheets. |
+| 2 | **Email Triage & Drafts** | ✅ Implemented | Classifies Gmail, flags action items, drafts replies, routes Review/Send/Hold/Delete. |
+| 3 | **Pipeline & Client Tracker** | ✅ Implemented | Staged pipelines, stall/overdue alerts, auto-advance, ClickUp + Google Sheets sync. |
+| 4 | **New Lead Classification** | ✅ Implemented | Auto-creates and tier-scores leads from unmatched inbound email. |
+| 5 | **Meeting Brief Generator** | ✅ Implemented | Pre-meeting briefs and post-meeting follow-up scans via Google Calendar. |
+| 6 | **Deliverable Generator** | ✅ Implemented | Template-based client deliverables. |
+
+**Project status:** feature-complete. Remaining work is deployment hardening (backend restructure, scraping on a dedicated worker queue, production images, CI).
+
+---|--------|--------|-------------|
 | 1 | **Competitor Intelligence** | ✅ Implemented | Swarm agents autonomously crawl e-commerce sites, extract pricing/stock data, and store historical trends in Postgres. Exportable via the UI. |
 | 2 | **Email Triage & Drafts** | ✅ Implemented | Scans connected inboxes, flags action items, generates high-confidence draft replies, and categorizes into Review/Send/Hold/Delete. |
 | 3 | **Pipeline & Client Tracker** | 🔨 Next Up | Tracks 8-stage sales pipelines and 7-step client processes. Flags overdue stages and auto-progresses accounts based on triggers. |
@@ -85,7 +99,7 @@ alembic -c db/alembic.ini upgrade head
 ### 2. Backend API
 Install dependencies and run the FastAPI server:
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python main.py
 ```
 *API runs on `http://localhost:8000`*
@@ -99,5 +113,17 @@ npm run dev
 ```
 *Dashboard runs on `http://localhost:3000`*
 
-### 4. Configurations
+### 4. Background worker (optional locally)
+```bash
+celery -A backend.celery_app worker --loglevel=info
+celery -A backend.celery_app beat --loglevel=info
+```
+Or run everything with `docker compose up --build`.
+
+### 5. Tests
+```bash
+python -m pytest tests/ -v   # requires Postgres at DATABASE_URL
+```
+
+### 6. Configurations
 Ensure all OAuth credentials, Firebase service accounts, and API keys are properly placed in the `config/` directory as specified in `.env.example`.
