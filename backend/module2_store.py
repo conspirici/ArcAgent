@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from sqlalchemy import create_engine, select, update, delete, or_, func, desc
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy import select, update, delete, or_, func, desc
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from backend.settings import settings
@@ -17,10 +16,7 @@ from backend.models import (
     EmailTriageRun, EmailProcessed, LlmDailyUsage
 )
 
-# Initialize SQLAlchemy engine and session factory
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://arcagent:arcpassword@localhost:5432/arcagent")
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+from backend.db import SessionLocal
 
 def get_session() -> Session:
     return SessionLocal()
@@ -144,6 +140,23 @@ def match_crm_entity(*, sender_email: str | None = None, sender_name: str | None
     session = session or get_session()
     try:
         allowed = [k.upper() for k in kinds] if kinds else None
+        
+        # 1. Check Module 3 tables (Client and Lead)
+        from backend.models import Client, Lead
+        
+        if sender_email:
+            email_lower = sender_email.strip().lower()
+            if not allowed or "CLIENT" in allowed:
+                client = session.query(Client).filter(Client.email == email_lower).first()
+                if client:
+                    return {"id": f"C-{client.id}", "kind": "CLIENT", "name": client.contact_name or client.company_name, "email": client.email}
+            if not allowed or "LEAD" in allowed:
+                lead = session.query(Lead).filter(Lead.email == email_lower).first()
+                if lead:
+                    # FR-3.3: reset stall clock whenever Module 2 sees an email from this lead
+                    lead.last_activity_at = _now()
+                    session.commit()
+                    return {"id": f"L-{lead.id}", "kind": "LEAD", "name": lead.contact_name or lead.company_name, "email": lead.email}
 
         def choose(objs: list[CrmEntity]) -> dict[str, Any] | None:
             for obj in objs:
@@ -151,6 +164,7 @@ def match_crm_entity(*, sender_email: str | None = None, sender_name: str | None
                     return _row_to_dict(obj)
             return None
 
+        # 2. Check Module 2 legacy CrmEntity table (Vendor / Internal)
         if sender_email:
             objs = session.execute(select(CrmEntity).where(CrmEntity.email == sender_email.strip().lower()).order_by(desc(CrmEntity.updated_at), desc(CrmEntity.id))).scalars().all()
             match = choose(objs)
@@ -179,6 +193,10 @@ def list_email_accounts(session: Session | None = None) -> list[dict[str, Any]]:
             item["message_count"] = session.scalar(select(func.count()).select_from(EmailMessage).where(EmailMessage.account_id == obj.id)) or 0
             item["needs_reply_count"] = session.scalar(select(func.count()).select_from(EmailMessage).where(EmailMessage.account_id == obj.id, EmailMessage.reply_needed == True)) or 0
             item["metadata"] = item.get("metadata_json", {})
+            if "refresh_token" in item["metadata"] or "token" in item["metadata"]:
+                item["connection_status"] = "CONNECTED"
+            else:
+                item["connection_status"] = "DISCONNECTED"
             result.append(item)
         return result
     finally:
@@ -319,7 +337,10 @@ def list_email_messages(*, account_id: int | None = None, category: str | None =
         if category:
             stmt = stmt.where(EmailMessage.category == category.upper())
         if status:
-            stmt = stmt.where(EmailMessage.status == status.upper())
+            if ',' in status:
+                stmt = stmt.where(EmailMessage.status.in_([s.strip().upper() for s in status.split(',')]))
+            else:
+                stmt = stmt.where(EmailMessage.status == status.upper())
         if needs_reply is not None:
             stmt = stmt.where(EmailMessage.reply_needed == needs_reply)
             
@@ -330,7 +351,22 @@ def list_email_messages(*, account_id: int | None = None, category: str | None =
         for obj in objs:
             item = _row_to_dict(obj)
             item["action_item_count"] = session.scalar(select(func.count()).select_from(EmailActionItem).where(EmailActionItem.message_id == obj.id)) or 0
-            item["draft_count"] = session.scalar(select(func.count()).select_from(EmailDraft).where(EmailDraft.message_id == obj.id)) or 0
+            
+            draft_obj = session.execute(select(EmailDraft).where(EmailDraft.message_id == obj.id).order_by(desc(EmailDraft.id)).limit(1)).scalars().first()
+            if draft_obj:
+                item["draft_id"] = draft_obj.id
+                item["draft_subject"] = draft_obj.subject
+                item["draft_snippet"] = draft_obj.body_text
+                item["draft_count"] = 1
+            else:
+                item["draft_id"] = None
+                item["draft_count"] = 0
+                
+            item["is_potential_lead"] = item.get("category") == "LEAD" and item.get("matched_entity_id") is None
+                
+            action_objs = session.execute(select(EmailActionItem).where(EmailActionItem.message_id == obj.id)).scalars().all()
+            item["action_items"] = [{"id": a.id, "task_description": a.task, "status": a.status.lower() if a.status else 'pending'} for a in action_objs]
+            
             result.append(item)
         return result
     finally:
@@ -370,6 +406,7 @@ def upsert_email_message(account_id: int, payload: dict[str, Any], session: Sess
             "subcategory": payload.get("subcategory"),
             "confidence": payload.get("confidence"),
             "matched_entity_id": payload.get("matched_entity_id"),
+            "matched_entity_kind": payload.get("matched_entity_kind"),
             "reply_needed": bool(payload.get("reply_needed")) if "reply_needed" in payload else None,
             "status": str(payload.get("status") or "NEW").upper(),
             "ai_summary": payload.get("ai_summary"),
@@ -472,7 +509,16 @@ def list_email_action_items(message_id: int | None = None, status: str | None = 
         if close_session:
             session.close()
 
-def upsert_email_draft(message_id: int, *, subject: str, body_text: str, body_html: str | None = None, provider: str = "gmail", provider_draft_id: str | None = None, status: str = "PENDING", session: Session | None = None) -> dict[str, Any]:
+def update_email_message_status(message_id: int, status: str) -> dict[str, Any] | None:
+    with get_session() as session:
+        obj = session.get(EmailMessage, message_id)
+        if obj:
+            obj.status = status.upper()
+            session.commit()
+            return _row_to_dict(obj)
+        return None
+
+def upsert_email_draft(message_id: int, *, subject: str, body_text: str | None = None, body_html: str | None = None, provider: str = "gmail", provider_draft_id: str | None = None, status: str = "PENDING", session: Session | None = None) -> dict[str, Any]:
     close_session = session is None
     session = session or get_session()
     try:

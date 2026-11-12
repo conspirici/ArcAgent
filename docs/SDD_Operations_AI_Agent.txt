@@ -23,7 +23,7 @@ Executes the 12 daily tasks in order; isolates per-task failures; assembles the 
 Module Services
 Six independently deployable services, one per module, each owning its own business logic.
 AI Reasoning
-Claude API for classification, scoring, drafting, and brief generation; Groq API for high-volume/low-latency extraction (reused from Modules 1–2).
+Groq API for classification, scoring, drafting, and brief generation, and for high-volume/low-latency extraction — standardized across all six modules (docs/gap_closure_plan.md Phase 4, Path A); Claude API was the original design, never integrated.
 Data
 PostgreSQL — single shared schema across all six modules.
 External Integrations
@@ -44,14 +44,14 @@ A Closed-Won transition is the one place Module 3 writes to the clients table on
 3.2 Module 4 — New Lead Classification
 3.2.1 Components
 ContactMatcher — called by Module 2's classification step; checks sender email/domain against the leads and clients tables.
-LeadExtractor — pulls company, product type, market, and intent from the message using the Claude API.
+LeadExtractor — pulls company, product type, market, and intent from the message using the Groq API.
 TierScorer — shared service (Section 3.5) also used by Module 3's daily re-score.
 3.2.2 Data Flow
 Module 2 classifies an inbound email → if ContactMatcher finds no existing record, LeadExtractor runs → TierScorer produces an initial score/tier → a new leads row is created with stage = Contacted or New Referral (FR-4.4) → a briefing card is generated → if tier ≥ 2, an immediate alert is sent (bypassing the daily digest).
 3.3 Module 5 — Meeting Brief Generator
 3.3.1 Components
 CalendarWatcher — polls the Calendar API on a short interval (independent of the 07:00 run) to catch meetings happening later the same day.
-BriefComposer — assembles current stage/step, last contact date, and open action items, then asks Claude for suggested talking points.
+BriefComposer — assembles current stage/step, last contact date, and open action items, then asks Groq for suggested talking points.
 NotesScanner — runs after a meeting's end time to look for notes and extract follow-up action items.
 3.3.2 Data Flow
 CalendarWatcher finds an event with an attendee matching a lead/client → BriefComposer reads that record plus its recent email thread → generates and emails the brief 30 minutes before the meeting → after the meeting, NotesScanner extracts action items and pushes them to ClickUp.
@@ -174,12 +174,9 @@ On failure, leave deliverable generation pending and retry next run
 ClickUp API
 Personal API token
 Check for existing open task before create, to satisfy the no-duplicate-task constraint (FR-3.16)
-Claude API
-API key
-Used for classification, scoring rationale, drafting, and brief composition
 Groq API
 API key, reused from Modules 1–2
-Used only where Modules 1–2 already use it; not introduced for Modules 3–6
+Used across all six modules — classification, scoring rationale, drafting, and brief composition (docs/gap_closure_plan.md Phase 4, Path A: reconciled 2026-09-19; Claude API was the original design, never integrated — every module standardized on Groq instead, documented per-module in docs/module4_dev_plan.md and docs/module5_dev_plan.md)
 7. Non-Functional Design Notes
 Every run writes a structured log row (start, end, per-task status) so failures in Section 5 are auditable without reading raw logs.
 Thresholds and tier weights live in the `thresholds` config table (Section 4) so they can be edited without a deploy.

@@ -23,8 +23,12 @@ coverage.xml
 
 # ─── Environment & Secrets ────────────────────────────────────────────────────
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+# Every credential file (service accounts, OAuth client secrets, tokens)
+# lives in config/ and must never be committed.
+config/*
+!config/README.md
 *.pem
 *.key
 credentials.json

@@ -1,71 +1,138 @@
-version: '3.8'
-
 services:
   # ---------------------
   # Core Data & Queues
   # ---------------------
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: arcagent-cloudflared
-    command: tunnel run
-    environment:
-      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
-    networks:
-      - arcagent-net
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   container_name: arcagent-cloudflared
+  #   command: tunnel run
+  #   environment:
+  #     - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+  #   networks:
+  #     - arcagent-net
 
+  # Resource limits below are sized for a 2 OCPU / 12GB host (e.g. Oracle's
+  # Ampere A1 flexible shape) — mem_limit totals ~7GB of the 12GB, leaving
+  # headroom for the OS and page cache; cpus totals are deliberately
+  # oversubscribed slightly (Docker's cpus limit is a soft scheduling cap,
+  # not a hard reservation like mem_limit) since these containers rarely
+  # peg 100% at the same time. These are a backstop, not the primary
+  # control — the real concurrency caps (MAX_CONCURRENT_RENDERS,
+  # MAX_CONCURRENT_EXTRACTIONS) live in application config via .env and are
+  # what actually keeps a scrape run from spiking RAM in the first place;
+  # this just stops a bug in that logic from being able to take the whole
+  # host down with it.
+  #
+  # Published ports are bound to 127.0.0.1 on purpose: Docker writes its own
+  # iptables rules that bypass the host firewall (ufw / Oracle's default
+  # INPUT rules), so a bare "5432:5432" is reachable from the internet as
+  # soon as the VCN security list allows it. Loopback-only still serves local
+  # dev (tests, psql) and a host-level Caddy proxying to 127.0.0.1:8000.
   postgres:
     image: postgres:15-alpine
     container_name: arcagent-postgres
+    restart: unless-stopped
+    mem_limit: 1.5g
+    cpus: 0.5
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-arcagent}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arcpassword}
       POSTGRES_DB: ${POSTGRES_DB:-arcagent}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - arcagent-net
 
   redis:
     image: redis:7-alpine
     container_name: arcagent-redis
-    ports:
-      - "6379:6379"
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.2
+    # Not published: only the containers talk to it, over arcagent-net.
     command: redis-server --save 60 1 --loglevel warning
     volumes:
       - redis_data:/data
     networks:
       - arcagent-net
 
+  # One-off: applies Alembic migrations, then exits. The app services wait
+  # for it to succeed, so schema changes ship with every `up` / deploy and the
+  # app itself never creates tables.
+  migrate:
+    build: .
+    command: alembic -c db/alembic.ini upgrade head
+    restart: "no"
+    env_file: .env
+    environment: &app-env
+      DATABASE_URL: postgresql://${POSTGRES_USER:-arcagent}:${POSTGRES_PASSWORD:-arcpassword}@postgres:5432/${POSTGRES_DB:-arcagent}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - arcagent-net
+
   arcagent-api:
     build: .
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 0.6
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file: .env
-    depends_on:
-      - postgres
-      - redis
+    environment: *app-env
+    # Credential files (service accounts, OAuth client secret, Gmail token)
+    # are mounted, never baked into the image. Read-write: the Gmail token
+    # file is rewritten on refresh / OAuth callback.
+    volumes:
+      - ./config:/app/config
+    depends_on: &app-deps
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    networks:
+      - arcagent-net
 
   celery_worker:
     build: .
     container_name: arcagent-celery-worker
-    command: celery -A backend.celery_app worker --loglevel=info
+    restart: unless-stopped
+    # Explicit concurrency instead of Celery's CPU-count default — this
+    # worker also drives the asyncio-based extraction pipeline internally,
+    # so its own process count doesn't need to scale with cores the way a
+    # pure-sync task worker's would.
+    command: celery -A backend.celery_app worker --loglevel=info --concurrency=2
+    mem_limit: 3g
+    cpus: 1.0
     env_file: .env
-    depends_on:
-      - postgres
-      - redis
+    environment: *app-env
+    volumes:
+      - ./config:/app/config
+    depends_on: *app-deps
     networks:
       - arcagent-net
 
   celery_beat:
     build: .
     container_name: arcagent-celery-beat
+    restart: unless-stopped
     command: celery -A backend.celery_app beat --loglevel=info
+    mem_limit: 256m
+    cpus: 0.2
     env_file: .env
-    depends_on:
-      - postgres
-      - redis
+    environment: *app-env
+    volumes:
+      - ./config:/app/config
+    depends_on: *app-deps
     networks:
       - arcagent-net
 

@@ -1,12 +1,33 @@
+# VCS / local environments
 .git
 .github
-.env
 .venv
 venv
+**/venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.claude
+
+# Secrets: never baked into an image. config/ is mounted at runtime
+# (see docker-compose.yml) and .env is passed via env_file.
+.env
+.env.*
+!.env.example
+config
+
+# Not part of the backend image
+web
+docs
+tests
 node_modules
-__pycache__
-*.pyc
-web/.next
+openapi*.json
+db/alembic/legacy_versions
+archive
+
+# Runtime output
 output
 legacy
 brain
+*.log

@@ -32,6 +32,18 @@ celery_app.conf.beat_schedule = {
         "task": "backend.tasks.run_calendar_watcher",
         "schedule": 1800.0, # Every 30 minutes
     },
+    "hold_reminders_check": {
+        "task": "backend.tasks.check_hold_reminders",
+        "schedule": 3600.0, # Every hour
+    },
+    "weekly_product_monitor": {
+        "task": "backend.tasks.run_weekly_product_monitor",
+        "schedule": crontab(hour=3, minute=0, day_of_week=0),  # Every Sunday at 3:00 AM
+    },
+    "weekly_status_reports": {
+        "task": "backend.tasks.run_weekly_status_reports",
+        "schedule": crontab(hour=6, minute=0, day_of_week=1),  # Every Monday at 6:00 AM (Module 6, FR-6.4)
+    },
 }
 
 if __name__ == '__main__':

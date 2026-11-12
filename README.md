@@ -1,6 +1,6 @@
 # ArcAgent — Enterprise AI Operations Platform
 
-> Modular AI-powered operations assistant that automates daily account management, email triage, pipeline tracking, and autonomous e-commerce extraction using a swarm-based AI architecture.
+> Modular AI-powered operations assistant that automates daily account management, email triage, pipeline tracking, and competitor e-commerce price monitoring.
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)
@@ -14,7 +14,7 @@
 
 ArcAgent is a full-stack, AI-native operating system designed to replace repetitive daily triage and monitoring work with structured, reliable automation.
 
-At its core, ArcAgent uses a **multi-agent swarm architecture** (`ai_engine`) to autonomously navigate, reason about, and extract data from the web, while a robust **FastAPI & PostgreSQL** backend manages state, and a modern **Next.js** dashboard provides human-in-the-loop oversight.
+At its core, a **FastAPI & PostgreSQL** backend (with Celery workers for scheduled jobs and crawl4ai/Groq-based extraction) manages state and automation, and a **Next.js** dashboard provides human-in-the-loop oversight.
 
 ### Key Features
 - **Autonomous Swarm Extraction** — Multi-agent system that autonomously discovers, navigates, and extracts structured product/competitor data without brittle DOM selectors.
@@ -30,12 +30,6 @@ The codebase has been meticulously structured into a multi-package, enterprise-r
 
 ```text
 ArcAgent/
-├── ai_engine/          # Autonomous AI Swarm Framework
-│   ├── ai_control_plane/  # Goal management and high-level planning
-│   ├── ai_workers/        # Specialized execution sub-agents
-│   ├── contracts/         # Strongly-typed schemas (Pydantic)
-│   ├── llm/               # Inference routing and cost tracking
-│   └── persistence/       # Redis/Postgres state management
 ├── backend/            # FastAPI REST API
 │   ├── models.py          # SQLAlchemy ORM definitions
 │   ├── db.py              # PostgreSQL connection & pooling
@@ -45,7 +39,8 @@ ArcAgent/
 │   └── components/        # Reusable UI components
 ├── db/                 # Alembic database migrations
 ├── config/             # Secure credentials (gitignored)
-└── docs/               # System documentation (SRS, SDD)
+├── docs/               # System documentation (SRS, SDD)
+└── archive/            # Reference-only code, not used or deployed
 ```
 
 ### The Tech Stack

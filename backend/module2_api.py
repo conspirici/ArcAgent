@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request, Depends
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+from backend.db import get_session
+from backend.logging_utils import get_logger
+from google_auth_oauthlib.flow import Flow
 
 from backend.module2_service import (
     EmailRecord,
@@ -27,6 +32,7 @@ from backend.module2_service import (
     process_incoming_email,
     update_email_action_item,
     update_email_draft,
+    update_email_message_status,
     upsert_crm_entity,
     upsert_email_draft,
     upsert_email_message,
@@ -38,6 +44,7 @@ from backend.module2_store import (
     get_email_message,
     get_email_overview,
     update_email_account,
+    upsert_email_account,
 )
 
 router = APIRouter(prefix="/api/email", tags=["module2"])
@@ -136,9 +143,11 @@ async def get_accounts() -> dict[str, Any]:
     return {"ok": True, "accounts": list_email_accounts()}
 
 
+
+
+
 @router.post("/accounts")
 async def create_account(payload: EmailAccountCreate) -> dict[str, Any]:
-    from backend.module2_store import upsert_email_account
 
     account = upsert_email_account(
         provider=payload.provider,
@@ -226,6 +235,53 @@ async def get_message(message_id: int) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Message not found")
     return {"ok": True, "message": message}
 
+@router.post("/messages/{message_id}/release-hold")
+async def release_message_hold(message_id: int) -> dict[str, Any]:
+    message = update_email_message_status(message_id, "TRIAGED")
+    if not message: raise HTTPException(status_code=404, detail="Message not found")
+    return {"ok": True, "message": message}
+
+@router.post("/messages/{message_id}/restore")
+async def restore_message(message_id: int) -> dict[str, Any]:
+    message = update_email_message_status(message_id, "TRIAGED")
+    if not message: raise HTTPException(status_code=404, detail="Message not found")
+    return {"ok": True, "message": message}
+
+@router.delete("/messages/{message_id}")
+async def delete_message(message_id: int) -> dict[str, Any]:
+    from sqlalchemy import select
+    from backend.models import EmailDraft
+    from backend.db import SessionLocal
+    from backend.module2_service import delete_gmail_draft
+    
+    with SessionLocal() as session:
+        drafts = session.execute(select(EmailDraft).where(EmailDraft.message_id == message_id)).scalars().all()
+        for draft in drafts:
+            if draft.provider_draft_id:
+                try:
+                    import asyncio
+                    await asyncio.to_thread(delete_gmail_draft, draft.id)
+                except Exception:
+                    pass
+
+    message = update_email_message_status(message_id, "DELETED")
+    if not message: raise HTTPException(status_code=404, detail="Message not found")
+    return {"ok": True, "message": message}
+
+
+@router.delete("/messages/{message_id}/permanent")
+async def permanently_delete_message(message_id: int, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """Bin's "Delete Forever" — an actual row delete, unlike the soft-delete
+    above. EmailDraft/EmailActionItem cascade via their FK's ON DELETE CASCADE."""
+    from backend.models import EmailMessage
+
+    message = session.get(EmailMessage, message_id)
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+    session.delete(message)
+    session.commit()
+    return {"ok": True}
+
 
 # ─── Import & Sync ───────────────────────────────────────────────────────────
 
@@ -244,8 +300,17 @@ async def sync_account(account_id: int, payload: EmailSyncRequest) -> dict[str, 
         raise HTTPException(status_code=404, detail="Account not found")
     try:
         result = await asyncio.to_thread(sync_gmail_account, account_id, limit=payload.limit, lookback_hours=payload.lookback_hours)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except Exception as exc:
+        if "invalid_grant" in str(exc):
+            from backend.db import SessionLocal, update_email_account
+            # Mark account as disconnected
+            with SessionLocal() as db:
+                update_email_account(db, account_id, active=False)
+            raise HTTPException(status_code=401, detail="Google authentication expired. Please re-connect your Gmail account.")
+        # The raw exception (Google API errors, stack details) is for the
+        # logs, not the person clicking Sync.
+        get_logger("arcagent.module2").exception("Gmail sync failed for account %s", account_id)
+        raise HTTPException(status_code=500, detail="Sync didn't finish. Please try again in a moment.") from exc
     return {"ok": True, **result}
 
 
@@ -273,7 +338,7 @@ async def generate_draft(message_id: int, payload: EmailDraftRequest) -> dict[st
         raw_json=message.get("raw_json") or {},
     )
     known_entity = match_crm_entity(sender_email=record.sender_email, sender_name=record.sender_name, sender_domain=record.sender_domain)
-    triage = process_incoming_email(record, known_entity=known_entity, user_instructions=payload.user_instructions)
+    triage = process_incoming_email(record, known_entity=known_entity, user_instructions=payload.user_instructions, is_manual_draft=True, own_display_name=(account or {}).get("display_name"))
     updated = upsert_email_message(
         record.account_id,
         {
@@ -292,15 +357,18 @@ async def generate_draft(message_id: int, payload: EmailDraftRequest) -> dict[st
             "subcategory": triage.get("subcategory"),
             "confidence": triage.get("confidence"),
             "matched_entity_id": triage.get("matched_entity_id"),
+            "matched_entity_kind": triage.get("matched_entity_kind"),
             "reply_needed": triage.get("reply_needed"),
-            "status": "DRAFTED" if triage.get("reply_needed") else message.get("status") or "TRIAGED",
+            "status": "DRAFTED" if triage.get("reply_body") else message.get("status") or "TRIAGED",
             "ai_summary": triage.get("summary"),
             "ai_notes": triage.get("notes"),
+            "ai_questions": triage.get("ai_questions", []),
         },
     )
     set_email_action_items(updated["id"], triage.get("action_items") or [])
     draft = None
-    if triage.get("reply_needed") or payload.force_refresh or payload.user_instructions:
+    from backend.notification_api import create_notification
+    if triage.get("reply_body"):
         draft = upsert_email_draft(
             updated["id"],
             subject=triage.get("reply_subject") or f"Re: {record.subject or 'Update'}",
@@ -309,8 +377,24 @@ async def generate_draft(message_id: int, payload: EmailDraftRequest) -> dict[st
             provider=account.get("provider", "gmail"),
             status="PENDING",
         )
-        # Assuming we just drafted it, make sure status is DRAFTED
         updated["status"] = "DRAFTED"
+        create_notification(
+            title="Draft Ready",
+            message=f"AI has prepared a draft for '{record.subject}'.",
+            type="draft_ready",
+            action_url="/triage"
+        )
+    else:
+        # If there's no reply body, it stays in TRIAGED (or HOLD)
+        updated["status"] = message.get("status") or "TRIAGED"
+        if triage.get("ai_questions"):
+            create_notification(
+                title="AI Needs Input",
+                message=f"AI has questions before drafting a reply for '{record.subject}'.",
+                type="ai_question",
+                action_url="/triage"
+            )
+        
     return {"ok": True, "draft": draft, "message": updated}
 
 
@@ -366,6 +450,8 @@ async def approve_draft(draft_id: int) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="Draft already sent")
     try:
         result = await asyncio.to_thread(push_draft_to_gmail, draft_id)
+        from backend.module2_store import update_email_message_status
+        update_email_message_status(draft["message_id"], "SAVED_TO_DRAFTS")
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, **result}
@@ -394,6 +480,7 @@ async def reject_draft(draft_id: int) -> dict[str, Any]:
     if draft.get("status") == "SENT":
         raise HTTPException(status_code=409, detail="Cannot reject a sent draft")
     updated = update_email_draft(draft_id, status="REJECTED")
+    update_email_message_status(draft["message_id"], "TRIAGED")
     return {"ok": True, "draft": updated}
 
 
@@ -467,22 +554,166 @@ class _TTLDict:
         for k in expired:
             del self._data[k]
 
+# In-process, so the API must run as a single worker process until this moves
+# to Redis (the callback can land on a different process than /oauth/url).
 OAUTH_SESSIONS = _TTLDict(ttl_seconds=600)  # Auto-expire after 10 minutes
 
-@router.get("/oauth/login")
-async def oauth_login() -> RedirectResponse:
-    from google_auth_oauthlib.flow import Flow
+GMAIL_OAUTH_SCOPES = [
+    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/gmail.compose',
+    'https://www.googleapis.com/auth/gmail.send',
+    # Module 5 (FR-5.1): calendar read scope, same Google Cloud
+    # project/OAuth grant as Gmail — requires re-consent once for
+    # any EmailAccount whose stored token predates this change.
+    'https://www.googleapis.com/auth/calendar.readonly',
+    # Module 6 (FR-6.1): Drive access for deliverable generation,
+    # reusing this same OAuth grant instead of the service account
+    # deliverable_generator.py originally used — a bare service
+    # account has 0 bytes of its own Drive storage and can't upload
+    # into a regular personal-Drive folder (storageQuotaExceeded)
+    # without Google Workspace + Shared Drives. Broader than
+    # drive.file: finding a pre-existing, human-created client
+    # folder requires listing folders this app didn't create.
+    # Requires re-consent (reconnect Gmail) for any EmailAccount
+    # whose stored token predates this change.
+    'https://www.googleapis.com/auth/drive',
+]
+
+
+def _gmail_oauth_flow() -> Flow:
     from backend.settings import settings
 
-    if not settings.gmail_client_secret_json or not settings.gmail_client_secret_json.exists():
-        raise HTTPException(status_code=500, detail="OAuth Client Secret is not configured.")
+    client_secret = settings.gmail_client_secret_json
+    if not client_secret or not client_secret.exists():
+        raise HTTPException(status_code=500, detail="Gmail OAuth client secret is not configured (GMAIL_CLIENT_SECRET_JSON).")
+    redirect_uri = settings.google_oauth_redirect_uri
+    if redirect_uri.startswith("http://"):
+        # oauthlib refuses plain-http redirect URIs; only local dev uses one.
+        os.environ['OAUTHLIB_INSECURE_TRANSPORT'] = '1'
+    return Flow.from_client_secrets_file(str(client_secret), scopes=GMAIL_OAUTH_SCOPES, redirect_uri=redirect_uri)
 
-    flow = Flow.from_client_secrets_file(
-        str(settings.gmail_client_secret_json),
-        scopes=["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose"],
-        redirect_uri="http://localhost:8000/auth/google/callback"
-    )
 
-    auth_url, state = flow.authorization_url(prompt="consent", access_type="offline")
+@router.get("/oauth/url")
+async def oauth_url() -> dict[str, Any]:
+    """Returns the Google consent URL for connecting (or re-consenting) a
+    Gmail account. Authenticated like the rest of this router — the frontend
+    fetches it with the Firebase token, then navigates to it — so only
+    signed-in users can start the flow. The callback below stays public (it's
+    Google redirecting the browser) and trusts only states issued here."""
+    flow = _gmail_oauth_flow()
+    auth_url, state = flow.authorization_url(prompt="consent", access_type="offline", include_granted_scopes='true')
     OAUTH_SESSIONS[state] = flow
-    return RedirectResponse(auth_url)
+    return {"ok": True, "url": auth_url}
+
+
+# Mounted without the Firebase dependency (see main.py): Google's redirect
+# carries no bearer token.
+public_router = APIRouter(tags=["module2"])
+
+
+@public_router.get("/auth/google/callback")
+def auth_google_callback(code: str, state: str) -> RedirectResponse:
+    from googleapiclient.discovery import build
+    from backend.settings import settings
+
+    flow = OAUTH_SESSIONS.pop(state, None)
+    if not flow:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+
+    flow.fetch_token(code=code)
+    creds = flow.credentials
+
+    if settings.gmail_token_json:
+        settings.gmail_token_json.write_text(creds.to_json(), encoding="utf-8")
+
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    profile = service.users().getProfile(userId="me").execute()
+    email_address = profile.get("emailAddress")
+
+    if email_address:
+        upsert_email_account(
+            provider="gmail",
+            email_address=email_address,
+            display_name=email_address.split("@")[0],
+            active=1,
+            sync_enabled=1,
+            metadata={
+                "token": creds.token,
+                "refresh_token": creds.refresh_token,
+                "token_uri": creds.token_uri,
+                "client_id": creds.client_id,
+                "client_secret": creds.client_secret,
+                "scopes": creds.scopes
+            }
+        )
+
+    return RedirectResponse(f"{settings.public_web_url}/triage")
+from pydantic import BaseModel
+class CreateLeadRequest(BaseModel):
+    category: str = "Lead"
+    email: str
+    company_name: str | None = None
+    contact_name: str | None = None
+    pipeline_stage: str = "New Referral"
+
+@router.post("/messages/{message_id}/create-lead")
+async def create_lead_from_message(message_id: int, payload: CreateLeadRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    from sqlalchemy import select
+    from backend.models import EmailMessage, Lead
+
+    message = session.execute(select(EmailMessage).where(EmailMessage.id == message_id)).scalars().first()
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    # Module 4's auto-intake (lead_intake.maybe_create_lead_from_email) already
+    # creates a Lead for most unmatched LEAD-category senders during sync — this
+    # manual path is the fallback for cases that slipped past it, so dedup by
+    # email (Lead.email is unique) instead of blindly inserting a duplicate.
+    existing = session.execute(select(Lead).where(Lead.email == payload.email)).scalars().first()
+    if existing:
+        lead = existing
+    else:
+        now = datetime.now(timezone.utc)
+        lead = Lead(
+            company_name=payload.company_name,
+            contact_name=payload.contact_name,
+            email=payload.email,
+            pipeline_stage=payload.pipeline_stage,
+            source="email_triage_manual",
+            date_entered_status=now,
+            last_activity_at=now,
+        )
+        session.add(lead)
+        session.flush()
+
+    message.matched_entity_id = lead.id
+    message.matched_entity_kind = "LEAD"
+    session.commit()
+
+    return {"ok": True, "entity_id": lead.id, "lead": {"id": lead.id, "email": lead.email, "company_name": lead.company_name, "pipeline_stage": lead.pipeline_stage}}
+
+@router.post("/messages/{message_id}/hold")
+async def hold_message(message_id: int) -> dict[str, Any]:
+    from backend.module2_store import update_email_message_status
+    message = update_email_message_status(message_id, "HOLD")
+    return {"ok": True, "message": message}
+
+@router.get("/messages-counts")
+async def get_messages_counts(account_id: int | None = None, session: Session = Depends(get_session)) -> dict[str, Any]:
+    from sqlalchemy import select, func
+    from backend.models import EmailMessage
+    stmt = select(EmailMessage.status, func.count()).group_by(EmailMessage.status)
+    if account_id:
+        stmt = stmt.where(EmailMessage.account_id == account_id)
+    result = session.execute(stmt).all()
+    counts = {status: count for status, count in result}
+    return {
+        "ok": True,
+        "counts": {
+            "REVIEW": counts.get("TRIAGED", 0),
+            "SEND": counts.get("DRAFTED", 0),
+            "DRAFTS": counts.get("SAVED_TO_DRAFTS", 0),
+            "HOLD": counts.get("HOLD", 0),
+            "BIN": counts.get("DELETED", 0),
+        }
+    }

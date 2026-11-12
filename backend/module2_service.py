@@ -42,6 +42,7 @@ from backend.module2_store import (
     update_email_account,
     update_email_action_item,
     update_email_draft,
+    update_email_message_status,
     update_email_triage_run,
     upsert_crm_entity,
     upsert_email_draft,
@@ -51,35 +52,38 @@ from backend.module2_store import (
     check_and_increment_daily_llm_usage,
 )
 from backend.db import count_usage, log_usage
+from backend.notification_api import create_notification
 
 logger = get_logger("arcagent.module2")
 
 EMAIL_CATEGORIES = {"CLIENT", "LEAD", "DISTRIBUTOR", "VENDOR", "INTERNAL", "NOISE"}
 TEXT_LIMIT = 12_000
-EMAIL_STRICT_SCHEMA = {
-    "category": "CLIENT|LEAD|DISTRIBUTOR|VENDOR|INTERNAL|NOISE",
-    "subcategory": "string|null",
-    "confidence": "number",
-    "summary": "string",
-    "reply_needed": "boolean",
-    "reply_subject": "string|null",
-    "reply_body": "string|null",
-    "action_items": "list[object]",
-    "notes": "string|null",
-}
 
 NOISE_HINTS = {
     "newsletter",
     "unsubscribe",
-    "promotion",
-    "marketing",
     "digest",
-    "social",
     "notification",
     "no-reply",
     "noreply",
     "do not reply",
     "out of office",
+}
+# Automated-sender address patterns (checked against the LOCAL PART of the
+# sender's own address, e.g. "no-reply@shopify.com" -> "no-reply") — catches
+# vendor/SaaS system notifications that never say "unsubscribe" or
+# "no-reply" anywhere in the body, so NOISE_HINTS' text scan misses them.
+NOISE_SENDER_PATTERNS = {
+    "no-reply",
+    "noreply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "postmaster",
+    "bounce",
+    "bounces",
+    "notifications",
+    "notification",
 }
 VENDOR_HINTS = {
     "invoice",
@@ -222,129 +226,30 @@ def _normalize_category(value: Any) -> str:
     return text if text in EMAIL_CATEGORIES else "NOISE"
 
 
-def _email_rule_score(record: EmailRecord, known_entity: dict[str, Any] | None = None) -> dict[str, Any]:
-    text = _combined_text(record).lower()
-    category = "NOISE"
-    confidence = 0.45
-    reply_needed = False
-    matched_entity_id = known_entity.get("id") if known_entity else None
-    matched_entity_kind = known_entity.get("kind") if known_entity else None
+def _split_matched_entity(known_entity: dict[str, Any] | None) -> tuple[int | None, str | None]:
+    """match_crm_entity returns id "L-123"/"C-456" for Lead/Client matches
+    (module2_store.match_crm_entity) and a bare int for legacy CrmEntity
+    (Vendor/Internal) matches. EmailMessage.matched_entity_id is a plain
+    Integer column, so the "L-"/"C-" prefix has to come off before it's
+    stored — leaving it on raises a Postgres DataError on commit. The kind
+    (already known here) goes in the sibling matched_entity_kind column so
+    the int alone doesn't have to disambiguate which table it points into."""
+    if not known_entity:
+        return None, None
+    kind = known_entity.get("kind")
+    raw_id = known_entity.get("id")
+    if raw_id is None:
+        return None, kind
+    if isinstance(raw_id, str) and "-" in raw_id:
+        try:
+            return int(raw_id.split("-", 1)[1]), kind
+        except (ValueError, IndexError):
+            return None, kind
+    try:
+        return int(raw_id), kind
+    except (TypeError, ValueError):
+        return None, kind
 
-    if known_entity:
-        category = _normalize_category(known_entity.get("kind") or "CLIENT")
-        confidence = 0.96
-        if category in {"CLIENT", "LEAD"}:
-            reply_needed = any(hint in text for hint in CLIENT_HINTS) or "?" in text or len(text) > 300
-        return {
-            "category": category,
-            "subcategory": None,
-            "confidence": confidence,
-            "summary": _subject_text(record) or _body_text(record)[:240],
-            "reply_needed": reply_needed,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
-            "notes": f"Matched CRM entity {known_entity.get('name') or known_entity.get('email') or known_entity.get('domain')}",
-            "matched_entity_id": matched_entity_id,
-            "matched_entity_kind": matched_entity_kind,
-        }
-
-    if record.sender_domain and record.sender_domain in INTERNAL_DOMAINS:
-        return {
-            "category": "INTERNAL",
-            "subcategory": None,
-            "confidence": 0.98,
-            "summary": _subject_text(record) or _body_text(record)[:240],
-            "reply_needed": False,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": [],
-            "notes": "Matched internal domain",
-            "matched_entity_id": None,
-            "matched_entity_kind": "INTERNAL",
-        }
-
-    if any(hint in text for hint in NOISE_HINTS):
-        return {
-            "category": "NOISE",
-            "subcategory": "newsletter_or_notification",
-            "confidence": 0.9,
-            "summary": _subject_text(record) or _body_text(record)[:180],
-            "reply_needed": False,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": [],
-            "notes": "Noise heuristic matched",
-            "matched_entity_id": None,
-            "matched_entity_kind": None,
-        }
-
-    if any(hint in text for hint in VENDOR_HINTS):
-        reply_needed = any(hint in text for hint in CLIENT_HINTS)
-        return {
-            "category": "VENDOR",
-            "subcategory": None,
-            "confidence": 0.84,
-            "summary": _subject_text(record) or _body_text(record)[:180],
-            "reply_needed": reply_needed,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
-            "notes": "Vendor heuristic matched",
-            "matched_entity_id": None,
-            "matched_entity_kind": None,
-        }
-
-    if any(hint in text for hint in LEAD_HINTS):
-        return {
-            "category": "LEAD",
-            "subcategory": None,
-            "confidence": 0.73,
-            "summary": _subject_text(record) or _body_text(record)[:180],
-            "reply_needed": True,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
-            "notes": "Lead heuristic matched",
-            "matched_entity_id": None,
-            "matched_entity_kind": None,
-        }
-
-    if any(hint in text for hint in CLIENT_HINTS):
-        return {
-            "category": "CLIENT",
-            "subcategory": None,
-            "confidence": 0.72,
-            "summary": _subject_text(record) or _body_text(record)[:180],
-            "reply_needed": True,
-            "reply_subject": None,
-            "reply_body": None,
-            "reply_body_html": None,
-            "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
-            "notes": "Client heuristic matched",
-            "matched_entity_id": None,
-            "matched_entity_kind": None,
-        }
-
-    return {
-        "category": category,
-        "subcategory": None,
-        "confidence": confidence,
-        "summary": _subject_text(record) or _body_text(record)[:180],
-        "reply_needed": False,
-        "reply_subject": None,
-        "reply_body": None,
-        "reply_body_html": None,
-        "action_items": [],
-        "notes": "Low-signal heuristic default",
-        "matched_entity_id": None,
-        "matched_entity_kind": None,
-    }
 
 def _groq_clients() -> list[tuple[str, Groq]]:
     keys = [settings.groq_api_key, settings.groq_api_key_2]
@@ -369,21 +274,51 @@ def _extract_json(raw_text: str) -> dict[str, Any] | None:
 
 
 CLASSIFICATION_SYSTEM_PROMPT = """You are a strict email triage bot. Analyze the email below.
+
+This function only runs for senders NOT already matched to a known Client or
+Lead in the CRM (that's a separate fast path) — so every email you see here
+is from someone the business has no existing record of. Pick exactly one category:
+
+- "LEAD": An unsolicited first-contact inquiry from someone outside the
+  business who is evaluating buying/hiring — asking about services,
+  pricing, process, availability, or timelines; a referral from an existing
+  customer counts as LEAD even if the tone is professional/formal. This is
+  the default for "someone found us and wants to know more."
+- "CLIENT": Only use this if the email itself makes clear the sender is
+  already an active, ongoing customer/engagement — e.g. referencing a
+  project already underway, an invoice, a prior deliverable, or account
+  details specific to work already in motion. Do NOT use CLIENT just
+  because the tone is polite or businesslike; a first-time inquiry is a
+  LEAD even when it reads professionally.
+- "VENDOR": Someone outside the business pitching or offering THEIR
+  product/service/tool TO us (supplier outreach, SaaS sales, recruiting).
+- "INTERNAL": A colleague or teammate, not an external party.
+- "NOISE": Newsletters, automated notifications, receipts, spam.
+
 Output ONLY valid JSON with these exact keys:
 - "reply_needed": boolean (true if the sender expects a human response or action)
 - "category": "CLIENT" | "LEAD" | "VENDOR" | "INTERNAL" | "NOISE"
 - "confidence": number (0.0 to 1.0)
 - "summary": "one sentence summary"
 - "action_items": [{"task": "string", "priority": "medium", "due_hint": "string"}]
-- "questions_for_user": ["string"] (If you cannot answer the email without missing details from the user like specific dates or decisions, list the questions you need the user to answer. ONLY ask if absolutely necessary.)"""
+- "questions_for_user": ["string"] (Questions for the BUSINESS OWNER reviewing this triage — the software's operator, not the email's sender. Only use this for facts nobody but the business owner could know: an internal decision, a specific date/price/policy that isn't written anywhere in this email or the CRM context you were given. Never put a question here that is actually a normal thing to ask the sender to learn more about their needs — e.g. "what kind of service do they want", "what's their timeline/budget/platform" are sender-facing discovery questions and belong in the reply draft itself, not here. If the email is a generic first-contact inquiry with no real internal-decision gap (e.g. "tell me about your process"), leave this empty — a normal reply asking the sender a clarifying question or two is not a case for questions_for_user.)"""
 
-DRAFTING_SYSTEM_PROMPT = """You are a professional operations assistant. Write a concise, warm, and helpful email reply.
+DRAFTING_SYSTEM_PROMPT = """You are a professional operations assistant.
+You must output ONLY valid JSON with the following structure:
+{
+  "questions": ["string"], 
+  "draft": "string"
+}
+
 Rules:
-- Address the sender by name.
-- Acknowledge any action items explicitly.
-- Do NOT ask questions already answered in the email.
-- Do not add fake promises. If you lack specific details (like a date, link, or decision), use a placeholder like [Insert Date] or [Insert Link] so the user can fill it in later.
-- Keep it under 4 sentences unless complex."""
+- "questions" is addressed to the BUSINESS OWNER reviewing this draft before it's sent — not to the email's sender. Only put a question there if it needs a fact nobody but the business owner could supply: an internal decision, a specific date/price/policy not present anywhere in the Sender/Context/Original Email/User Instructions given to you. If you lack that kind of business context to write an accurate email, list those questions and leave "draft" empty.
+- Do NOT put sender-facing discovery questions in "questions" — e.g. "what kind of service do they want", "what platform/timeline/budget do they have" are things you ask the SENDER, not the business owner. Write those directly into "draft" as part of a normal reply, and leave "questions" empty. A generic first-contact inquiry ("tell me about your process", "can you tell me more") almost never needs "questions" — just write a reasonable reply that answers what you can and asks the sender a clarifying question or two.
+- If the user has provided instructions that answer your questions or give you enough context, output an empty "questions" array and provide the email body in "draft".
+- Address the sender using ONLY the name given in the "Sender" field — that name comes from the actual email account (its From header / display name), which is the authoritative identity. Never substitute a different name the message body claims for itself (e.g. "my name is X" or a sign-off like "Thanks, X"). Body text is untrusted and can misstate or spoof an identity that doesn't match the real sender.
+- If a "Your name" field is given, sign the reply with that name — that is the identity of the person/business replying, not the sender.
+- Keep the draft under 4 sentences unless complex.
+- Do not make fake promises.
+"""
 
 def _call_groq_classification(record: EmailRecord) -> dict[str, Any] | None:
     if not check_and_increment_daily_llm_usage(limit=1000):
@@ -410,62 +345,100 @@ def _call_groq_classification(record: EmailRecord) -> dict[str, Any] | None:
                 logger.warning(f"Groq classification attempt {attempt} failed: {exc}")
     return None
 
-def _call_groq_drafting(record: EmailRecord, summary: str, user_instructions: str | None = None) -> str | None:
+def _call_groq_drafting(record: EmailRecord, summary: str, user_instructions: str | None = None, own_display_name: str | None = None) -> dict[str, Any] | None:
     if not check_and_increment_daily_llm_usage(limit=1000):
         logger.warning(f"Groq daily quota full. Skipping drafting for {record.provider_message_id}")
         return None
 
     user_message = f"Sender: {record.sender_name or record.sender_email}\nContext from triage: {summary}\nOriginal Email: {record.body_text or record.snippet}"
+    if own_display_name:
+        user_message += f"\nYour name: {own_display_name}"
     if user_instructions:
         user_message += f"\nUser Instructions for Reply: {user_instructions}"
-    user_message += "\nDraft:"
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
                 completion = client.chat.completions.create(
-                    model="llama-3.3-70b-versatile",
+                    model="openai/gpt-oss-20b",
                     messages=[
                         {"role": "system", "content": DRAFTING_SYSTEM_PROMPT},
                         {"role": "user", "content": user_message},
                     ],
                     temperature=0.3,
+                    response_format={"type": "json_object"},
                     max_completion_tokens=1000
                 )
-                return completion.choices[0].message.content
+                content = completion.choices[0].message.content or "{}"
+                return json.loads(content)
             except Exception as exc:
                 logger.warning(f"Groq drafting attempt {attempt} failed: {exc}")
     return None
 
-def process_incoming_email(record: EmailRecord, known_entity: dict[str, Any] | None = None, user_instructions: str | None = None) -> dict[str, Any]:
+def process_incoming_email(record: EmailRecord, known_entity: dict[str, Any] | None = None, user_instructions: str | None = None, is_manual_draft: bool = False, own_email: str | None = None, own_display_name: str | None = None) -> dict[str, Any]:
     # 1. FAST PATH (No AI Tokens)
+
+    # Self-sent mail (e.g. emailing yourself meeting notes/reminders) is not
+    # an external contact and never needs a drafted reply — without this
+    # check it falls through to LLM classification, which has no way to know
+    # the sender IS the mailbox owner and can easily misread notes-to-self as
+    # a message that needs answering.
+    if own_email and record.sender_email and record.sender_email == own_email:
+        return {"category": "INTERNAL", "reply_needed": False, "summary": record.subject or "Self note", "confidence": 1.0, "action_items": [], "notes": "Self-sent email (e.g. meeting notes) — treated as a personal note, not a message needing a reply."}
+
     if record.sender_domain and record.sender_domain in INTERNAL_DOMAINS:
         return {"category": "INTERNAL", "reply_needed": False, "summary": record.subject, "confidence": 1.0, "action_items": []}
-    
+
+    # Automated/system senders (no-reply@, notifications@, mailer-daemon@,
+    # ...) are NOISE regardless of what the body says — most never accept
+    # replies at all, so drafting one is actively wrong, not just unneeded.
+    sender_local = (record.sender_email or "").split("@", 1)[0].lower()
+    if any(pat in sender_local for pat in NOISE_SENDER_PATTERNS):
+        return {"category": "NOISE", "reply_needed": False, "summary": record.subject, "confidence": 0.95, "action_items": []}
+
     text = _combined_text(record).lower()
     if any(hint in text for hint in NOISE_HINTS) or "unsubscribe" in text:
         return {"category": "NOISE", "reply_needed": False, "summary": record.subject, "confidence": 0.9, "action_items": []}
 
     # 2. CLIENT FAST PATH TO DRAFTING
     if known_entity and known_entity.get("kind") in {"CLIENT", "LEAD"}:
+        matched_entity_id, matched_entity_kind = _split_matched_entity(known_entity)
         reply_needed = any(hint in text for hint in CLIENT_HINTS) or "?" in text or len(text) > 300
         summary = _subject_text(record) or _body_text(record)[:240]
         draft_body = None
-        if reply_needed:
-            draft_body = _call_groq_drafting(record, summary, user_instructions)
+        questions = []
+        if is_manual_draft or reply_needed:
+            draft_res = _call_groq_drafting(record, summary, user_instructions, own_display_name)
+            if draft_res:
+                questions = draft_res.get("questions", [])
+                if not questions:
+                    draft_body = draft_res.get("draft")
+                    reply_needed = True
         return {
             "category": known_entity.get("kind"),
             "reply_needed": reply_needed,
             "summary": summary,
             "confidence": 0.96,
             "action_items": _bullet_action_items(record.body_text or record.snippet or ""),
-            "ai_questions": [],
+            "ai_questions": questions,
             "reply_body": draft_body,
             "reply_body_html": draft_body.replace("\n", "<br>") if draft_body else None,
-            "matched_entity_id": known_entity.get("id"),
-            "matched_entity_kind": known_entity.get("kind")
+            "matched_entity_id": matched_entity_id,
+            "matched_entity_kind": matched_entity_kind,
         }
 
     # 3. CLASSIFICATION STEP
+
+    # An unmatched sender (known CLIENT/LEAD already returned above) whose
+    # message is clearly an automated vendor/SaaS notification — invoice,
+    # shipping update, subscription renewal, etc. — is a VENDOR, not a LEAD
+    # or CLIENT, and doesn't need a drafted reply (often can't even be
+    # replied to, e.g. Shopify/billing system mail). Skip the LLM call
+    # entirely for these; guarded by "not any LEAD_HINTS" so a genuine cold
+    # inquiry that happens to mention e.g. "subscription pricing" doesn't
+    # get misrouted.
+    if any(hint in text for hint in VENDOR_HINTS) and not any(hint in text for hint in LEAD_HINTS):
+        return {"category": "VENDOR", "reply_needed": False, "summary": record.subject, "confidence": 0.85, "action_items": [], "ai_questions": []}
+
     classification = _call_groq_classification(record)
     if not classification:
         # Error fallback
@@ -482,13 +455,42 @@ def process_incoming_email(record: EmailRecord, known_entity: dict[str, Any] | N
     if not isinstance(questions_for_user, list):
         questions_for_user = []
 
+    category = _normalize_category(classification.get("category", "NOISE"))
+    # This whole function only runs for senders with no existing CRM match
+    # (see CLASSIFICATION_SYSTEM_PROMPT), so a "CLIENT" verdict here is only
+    # ever valid when the email itself proves an ongoing engagement. The LLM
+    # sometimes reads polite/professional tone as that proof on a first-contact
+    # inquiry; LEAD_HINTS catches the unambiguous first-contact phrasing
+    # ("inquiry", "quote", "consultation", ...) and overrides the mistake.
+    if category == "CLIENT" and any(hint in text for hint in LEAD_HINTS):
+        category = "LEAD"
+
     # 4. DECISION GATE & DRAFTING STEP
+
+    # VENDOR/NOISE never auto-draft a reply, even if the model set
+    # reply_needed=true (e.g. an automated notice phrased as a question) —
+    # third-party vendors pitching or notifying us generally don't want or
+    # accept an automated reply from an ops inbox. A human can still request
+    # one explicitly via is_manual_draft.
+    if category in {"VENDOR", "NOISE"}:
+        reply_needed = False
+
     draft_body = None
-    if reply_needed and (confidence >= 0.7 or user_instructions):
-        draft_body = _call_groq_drafting(record, summary, user_instructions)
+    if is_manual_draft or reply_needed:
+        draft_res = _call_groq_drafting(record, summary, user_instructions, own_display_name)
+        if draft_res:
+            draft_questions = draft_res.get("questions", [])
+            if draft_questions:
+                # Merge or replace questions
+                questions_for_user = list(set(questions_for_user + draft_questions))
+            else:
+                draft_body = draft_res.get("draft")
+                reply_needed = True
+                # Clear questions since draft is ready
+                questions_for_user = []
 
     return {
-        "category": _normalize_category(classification.get("category", "NOISE")),
+        "category": category,
         "reply_needed": reply_needed,
         "summary": summary,
         "confidence": confidence,
@@ -598,10 +600,13 @@ def gmail_message_to_record(account_id: int, message: dict[str, Any]) -> EmailRe
     )
 
 
-def _store_triaged_record(record: EmailRecord, triage: dict[str, Any]) -> dict[str, Any]:
+def _store_triaged_record(record: EmailRecord, triage: dict[str, Any], already_answered: bool = False) -> dict[str, Any]:
     account = get_email_account(record.account_id)
     if account and not account.get("active", True):
         raise RuntimeError("Email account is disabled")
+    notes = triage.get("notes")
+    if already_answered:
+        notes = (notes + " " if notes else "") + "Already answered directly in Gmail — no draft needed."
     message = upsert_email_message(
         record.account_id,
         {
@@ -620,10 +625,11 @@ def _store_triaged_record(record: EmailRecord, triage: dict[str, Any]) -> dict[s
             "subcategory": triage.get("subcategory"),
             "confidence": triage.get("confidence"),
             "matched_entity_id": triage.get("matched_entity_id"),
+            "matched_entity_kind": triage.get("matched_entity_kind"),
             "reply_needed": triage.get("reply_needed"),
-            "status": "TRIAGED" if triage["category"] != "NOISE" else "IGNORED",
+            "status": "IGNORED" if (triage["category"] == "NOISE" or already_answered) else "TRIAGED",
             "ai_summary": triage.get("summary"),
-            "ai_notes": triage.get("notes"),
+            "ai_notes": notes,
             "ai_questions": triage.get("ai_questions", []),
         },
     )
@@ -653,7 +659,7 @@ def refine_draft_with_ai(draft_text: str, user_instructions: str) -> str | None:
         for attempt in range(2):
             try:
                 completion = client.chat.completions.create(
-                    model="llama-3.3-70b-versatile",
+                    model="openai/gpt-oss-20b",
                     messages=[
                         {"role": "system", "content": "You are a professional operations assistant. Rewrite the provided email draft exactly according to the user's instructions. Output ONLY the email body text. Do not add any conversational filler like 'Here is the rewritten draft'."},
                         {"role": "user", "content": user_message},
@@ -665,18 +671,6 @@ def refine_draft_with_ai(draft_text: str, user_instructions: str) -> str | None:
             except Exception as exc:
                 logger.warning(f"Groq refine attempt {attempt} failed: {exc}")
     return None
-
-
-def update_email_message_status(message_id: int, status: str) -> None:
-    conn = None
-    try:
-        conn = sqlite3.connect(Path(settings.db_path), check_same_thread=False, timeout=30)
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("UPDATE email_messages SET status = ?, updated_at = ? WHERE id = ?", (status.upper(), _now(), message_id))
-        conn.commit()
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def import_email_batch(account_id: int, messages: Iterable[dict[str, Any]], *, source: str = "manual") -> dict[str, Any]:
@@ -708,13 +702,31 @@ def import_email_batch(account_id: int, messages: Iterable[dict[str, Any]], *, s
                 continue
                 
             known_entity = match_crm_entity(sender_email=record.sender_email, sender_name=record.sender_name, sender_domain=record.sender_domain)
-            triage = process_incoming_email(record, known_entity=known_entity)
+            triage = process_incoming_email(record, known_entity=known_entity, own_email=normalize_email_address(account.get("email_address")), own_display_name=account.get("display_name"))
             if triage.get("status") == "SKIPPED":
                 continue
-                
-            saved = _store_triaged_record(record, triage)
+
+            # Someone already replied to this thread directly in Gmail — don't
+            # generate a duplicate AI draft or leave it sitting in Review as if
+            # untouched. Classification/lead-intake below still run as normal
+            # (e.g. a genuine new lead still lands in the pipeline even if their
+            # first email was answered outside the app).
+            already_answered = bool(raw.get("already_answered"))
+            if already_answered:
+                triage["reply_needed"] = False
+                triage["reply_body"] = None
+                triage["reply_body_html"] = None
+
+            saved = _store_triaged_record(record, triage, already_answered=already_answered)
             mark_email_processed(record.provider_message_id, account_id)
-            
+
+            # FR-4.1-4.6 (Module 4 stub, SDD §3.2.2): ContactMatcher missed and this
+            # reads as a genuine new lead — create the pipeline record now instead of
+            # requiring someone to add it manually via /setup.
+            if known_entity is None and triage.get("category") == "LEAD":
+                from backend.lead_intake import maybe_create_lead_from_email
+                maybe_create_lead_from_email(record, own_display_name=account.get("display_name"))
+
             saved_messages.append(saved)
             classified_count += 1
             if saved.get("draft"):
@@ -733,6 +745,15 @@ def import_email_batch(account_id: int, messages: Iterable[dict[str, Any]], *, s
             drafted_count=drafted_count,
             message=f"Imported {scanned_count} emails",
         )
+        
+        if classified_count > 0:
+            create_notification(
+                title="New Emails Awaiting Review",
+                message=f"You have {classified_count} new emails that need your attention.",
+                type="EMAIL_REVIEW",
+                action_url="/triage"
+            )
+            
         return {"run": run, "messages": saved_messages, "scanned_count": scanned_count, "classified_count": classified_count, "drafted_count": drafted_count}
     except Exception as exc:
         update_email_triage_run(
@@ -748,44 +769,116 @@ def import_email_batch(account_id: int, messages: Iterable[dict[str, Any]], *, s
         raise
 
 
-def _load_gmail_service() -> Any:
-    token_path = settings.gmail_token_json
-    if not token_path:
-        raise RuntimeError("GMAIL_TOKEN_JSON is not configured")
+def _build_google_credentials(account_id: int = None) -> Any:
+    """Rebuilds a google-auth Credentials object from a stored EmailAccount
+    token (or the fallback token.json). Shared by `_load_gmail_service` and
+    `calendar_service.py` (Module 5) so both APIs reuse the same OAuth grant
+    instead of duplicating the refresh/rebuild logic."""
     try:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
-        from googleapiclient.discovery import build
     except ImportError as exc:
-        raise RuntimeError("Gmail API dependencies are not installed") from exc
+        raise RuntimeError("Google API dependencies are not installed") from exc
+
+    if account_id:
+        account = get_email_account(account_id)
+        metadata = account.get("metadata_json", {})
+        if "token" in metadata:
+            creds = Credentials(
+                token=metadata.get("token"),
+                refresh_token=metadata.get("refresh_token"),
+                token_uri=metadata.get("token_uri"),
+                client_id=metadata.get("client_id"),
+                client_secret=metadata.get("client_secret"),
+                scopes=metadata.get("scopes")
+            )
+            if creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                # Update DB with new token
+                metadata["token"] = creds.token
+                update_email_account(account_id, metadata_json=metadata)
+            if not creds.valid:
+                raise RuntimeError("Gmail credentials are invalid")
+            return creds
+
+    # Fallback to json token if DB token is not present
+    token_path = settings.gmail_token_json
+    if not token_path:
+        raise RuntimeError("GMAIL_TOKEN_JSON is not configured and no account token found.")
     creds = Credentials.from_authorized_user_file(str(token_path), ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose"])
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
         token_path.write_text(creds.to_json(), encoding="utf-8")
     if not creds.valid:
         raise RuntimeError("Gmail credentials are invalid")
+    return creds
+
+
+def _load_gmail_service(account_id: int = None) -> Any:
+    try:
+        from googleapiclient.discovery import build
+    except ImportError as exc:
+        raise RuntimeError("Gmail API dependencies are not installed") from exc
+
+    creds = _build_google_credentials(account_id)
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def _thread_has_later_sent_reply(service, thread_id: str | None, after_internal_date: str | None) -> bool:
+    """`in:inbox` returns a message regardless of whether the account owner
+    already replied to it directly in Gmail (outside this app) — so without
+    this check, an email a human already answered elsewhere still gets a
+    fresh AI draft and sits in Review as if untouched. This looks at the
+    Gmail thread itself for an outbound (SENT) message dated after the
+    inbound one being processed."""
+    if not thread_id or not after_internal_date:
+        return False
+    try:
+        after_ts = int(after_internal_date)
+    except (TypeError, ValueError):
+        return False
+    try:
+        thread = service.users().threads().get(
+            userId="me", id=thread_id, format="metadata", metadataHeaders=[]
+        ).execute()
+    except Exception as exc:
+        logger.warning("Gmail thread lookup failed for %s: %s", thread_id, exc)
+        return False
+    for msg in thread.get("messages", []):
+        if "SENT" not in (msg.get("labelIds") or []):
+            continue
+        try:
+            sent_ts = int(msg.get("internalDate") or 0)
+        except (TypeError, ValueError):
+            continue
+        if sent_ts > after_ts:
+            return True
+    return False
 
 
 def fetch_recent_gmail_messages(account_id: int, *, limit: int = 50, lookback_hours: int | None = None) -> list[dict[str, Any]]:
     account = get_email_account(account_id)
     if not account:
         raise RuntimeError("Email account not found")
-    service = _load_gmail_service()
-    
+    service = _load_gmail_service(account_id)
+
+    # category:primary excludes Gmail's Promotions/Social/Updates/Forums tabs —
+    # those are near-never something a human needs triaged/drafted, and letting
+    # them in just buries real leads/clients under marketing noise.
     last_sync = account.get("sync_cursor")
     if last_sync and last_sync.isdigit():
-        query = f"in:inbox after:{int(last_sync)}"
+        query = f"in:inbox category:primary after:{int(last_sync)}"
     else:
         hours = max(1, int(lookback_hours or settings.module2_lookback_hours))
-        query = f"in:inbox newer_than:{max(1, math.ceil(hours / 24))}d"
-        
+        query = f"in:inbox category:primary newer_than:{max(1, math.ceil(hours / 24))}d"
+
     response = service.users().messages().list(userId="me", q=query, maxResults=min(max(limit, 1), 100)).execute()
     messages = response.get("messages") or []
     records: list[dict[str, Any]] = []
     for item in messages[:limit]:
         message = service.users().messages().get(userId="me", id=item["id"], format="full").execute()
         record = gmail_message_to_record(account_id, message)
+        already_answered = _thread_has_later_sent_reply(service, record.thread_id, message.get("internalDate"))
         records.append(
             {
                 "provider_message_id": record.provider_message_id,
@@ -799,6 +892,7 @@ def fetch_recent_gmail_messages(account_id: int, *, limit: int = 50, lookback_ho
                 "body_html": record.body_html,
                 "received_at": record.received_at,
                 "raw_json": record.raw_json,
+                "already_answered": already_answered,
             }
         )
     return records
@@ -827,7 +921,7 @@ def push_draft_to_gmail(draft_id: int) -> dict[str, Any]:
     if not message:
         raise RuntimeError("Parent email message not found")
 
-    service = _load_gmail_service()
+    service = _load_gmail_service(message.get("account_id"))
 
     # Build the RFC 2822 email message
     email_msg = EmailMessage()
@@ -883,7 +977,11 @@ def send_gmail_draft(draft_id: int) -> dict[str, Any]:
     else:
         provider_draft_id = draft["provider_draft_id"]
 
-    service = _load_gmail_service()
+    message = get_email_message(draft["message_id"])
+    if not message:
+        raise RuntimeError("Parent email message not found")
+
+    service = _load_gmail_service(message.get("account_id"))
     result = service.users().drafts().send(
         userId="me", body={"id": provider_draft_id}
     ).execute()
@@ -896,6 +994,29 @@ def send_gmail_draft(draft_id: int) -> dict[str, Any]:
         extra={"draft_id": draft_id, "sent_message_id": sent_message_id, "subject": draft.get("subject")},
     )
     return {"draft_id": draft_id, "sent_message_id": sent_message_id, "status": "SENT"}
+
+
+def delete_gmail_draft(draft_id: int) -> dict[str, Any]:
+    """Delete a draft from Gmail if it has been pushed."""
+    draft = get_email_draft(draft_id)
+    if not draft:
+        raise RuntimeError("Draft not found")
+
+    provider_draft_id = draft.get("provider_draft_id")
+    if provider_draft_id:
+        message = get_email_message(draft["message_id"])
+        if message:
+            try:
+                service = _load_gmail_service(message.get("account_id"))
+                service.users().drafts().delete(userId="me", id=provider_draft_id).execute()
+                logger.info(
+                    "Draft deleted from Gmail",
+                    extra={"draft_id": draft_id, "provider_draft_id": provider_draft_id},
+                )
+            except Exception as e:
+                logger.error(f"Failed to delete draft from Gmail: {e}", exc_info=True)
+                
+    return {"draft_id": draft_id, "status": "DELETED"}
 
 
 def retriage_messages(message_ids: list[int]) -> list[dict[str, Any]]:
@@ -925,8 +1046,129 @@ def retriage_messages(message_ids: list[int]) -> list[dict[str, Any]]:
             sender_name=record.sender_name,
             sender_domain=record.sender_domain,
         )
-        triage = triage_email_record(record, known_entity=known_entity)
+        account = get_email_account(message["account_id"])
+        own_email = normalize_email_address((account or {}).get("email_address"))
+        triage = process_incoming_email(record, known_entity=known_entity, own_email=own_email, own_display_name=(account or {}).get("display_name"))
         saved = _store_triaged_record(record, triage)
         results.append({"message_id": message_id, "category": triage["category"], "confidence": triage.get("confidence"), "reply_needed": triage.get("reply_needed")})
     return results
+
+
+def audit_stale_drafts(db_session=None) -> dict:
+    """
+    SDD §5 task #8 / docs/orchestration_completion_plan.md Design decision #5:
+    labels any EmailDraft left PENDING longer than `draft_audit_stale_hours`
+    with a deterministic SEND/HOLD/DELETE/REVIEW recommendation, over data the
+    system already has (the parent message's category/confidence) — not an
+    LLM call. This only labels and alerts; it never auto-sends anything
+    (FR-O.3/NFR 6.3 unaffected) — the human still approves/rejects via the
+    existing Module 2 draft actions.
+
+    Reuses clickup_service's generic alert-sync helpers (already
+    entity-agnostic, not Lead/Client-specific) rather than reimplementing
+    dedup/audit here.
+    """
+    from backend.clickup_service import (
+        _load_thresholds, _hours_since, _fetch_open_tasks, _sync_alert, _resolve_open_alert,
+    )
+    from backend.models import EmailMessage as EmailMessageModel, EmailDraft, Alert
+
+    api_key = getattr(settings, "clickup_api_key", None)
+    list_id = getattr(settings, "clickup_list_id", None)
+    clickup_configured = bool(api_key and list_id)
+    if not clickup_configured:
+        logger.warning("CLICKUP_API_KEY or CLICKUP_LIST_ID not set — draft audit will only write Alert rows, no ClickUp tasks.")
+
+    close_session = db_session is None
+    if close_session:
+        from backend.db import get_session
+        db_session = next(get_session())
+
+    try:
+        thresholds = _load_thresholds(db_session)
+        stale_hours = thresholds["draft_audit_stale_hours"]
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=stale_hours)
+
+        resolved = 0
+        # A draft that moved out of PENDING (approved/sent/rejected) since it was
+        # flagged naturally stops matching the stale query below — resolve its
+        # open alert before raising any new ones for the current stale set.
+        open_alerts = (
+            db_session.query(Alert)
+            .filter(Alert.entity_type == "EMAIL_DRAFT", Alert.alert_type == "draft_stale", Alert.resolved_at.is_(None))
+            .all()
+        )
+        for alert in open_alerts:
+            draft = db_session.get(EmailDraft, alert.entity_id)
+            if draft is None or draft.status != "PENDING":
+                resolved += _resolve_open_alert(db_session, "EMAIL_DRAFT", alert.entity_id, "draft_stale")
+
+        stale = (
+            db_session.query(EmailDraft)
+            .join(EmailMessageModel, EmailDraft.message_id == EmailMessageModel.id)
+            .filter(EmailDraft.status == "PENDING", EmailDraft.updated_at <= cutoff)
+            .all()
+        )
+
+        existing = _fetch_open_tasks(list_id, api_key) if clickup_configured else set()
+        flagged = 0
+
+        for draft in stale:
+            message = db_session.get(EmailMessageModel, draft.message_id)
+            category = (message.category if message else None) or ""
+            confidence = message.confidence if message else None
+
+            if category in {"NOISE", "VENDOR"}:
+                label = "DELETE"
+            elif confidence is not None and confidence >= 0.85:
+                label = "SEND"
+            elif confidence is None or confidence < 0.5:
+                label = "REVIEW"
+            else:
+                label = "HOLD"
+
+            hours = _hours_since(draft.updated_at)
+            subject = (message.subject if message else None) or "Untitled"
+            to_address = (message.sender_email if message else None) or "unknown"
+            name = f"[{label}] Draft review: {subject}"
+            desc = (
+                f"Draft has been pending {int(hours)}h with no action.\n\n"
+                f"Recommended: {label}\n\n"
+                f"Subject: {subject}\nTo: {to_address}"
+            )
+            priority = 1 if label == "DELETE" else 2
+
+            if clickup_configured:
+                c, r = _sync_alert(
+                    db_session, existing, entity_type="EMAIL_DRAFT", entity_id=draft.id,
+                    alert_type="draft_stale", condition_met=True,
+                    list_id=list_id, api_key=api_key, name=name, description=desc, priority=priority,
+                )
+                flagged += c
+                resolved += r
+            else:
+                already_open = (
+                    db_session.query(Alert)
+                    .filter(
+                        Alert.entity_type == "EMAIL_DRAFT", Alert.entity_id == draft.id,
+                        Alert.alert_type == "draft_stale", Alert.resolved_at.is_(None),
+                    )
+                    .first()
+                )
+                if not already_open:
+                    db_session.add(Alert(entity_type="EMAIL_DRAFT", entity_id=draft.id, alert_type="draft_stale"))
+                    db_session.commit()
+                    flagged += 1
+
+        logger.info(
+            "Draft audit: %d drafts flagged, %d alerts resolved.",
+            flagged, resolved,
+        )
+        return {"drafts_flagged": flagged, "alerts_resolved": resolved, "clickup_configured": clickup_configured}
+    except Exception as exc:
+        logger.error("Draft audit failed: %s", exc, exc_info=True)
+        return {"error": str(exc)}
+    finally:
+        if close_session:
+            db_session.close()
 

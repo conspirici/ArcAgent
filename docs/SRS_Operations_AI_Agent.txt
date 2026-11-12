@@ -78,7 +78,7 @@ Deploys modules, monitors error logs
 Backend service deployed on a Linux server (cloud VM or container)
 PostgreSQL as the primary data store, shared across all six modules
 Scheduled execution via server-side cron (not client-side scripting), triggering once daily at 07:00 local time
-Outbound integrations: Gmail API, Google Calendar API, Google Sheets API, Google Drive API, ClickUp API, Anthropic Claude API, Groq API
+Outbound integrations: Gmail API, Google Calendar API, Google Sheets API, Google Drive API, ClickUp API, Groq API
 2.5 Design & Implementation Constraints
 No client-facing communication may be sent automatically — every outbound email is saved as a draft pending human approval
 The system must not create duplicate tasks in ClickUp — it must check for an existing open task before creating a new one
@@ -298,12 +298,9 @@ New integration
 ClickUp API
 Create/update ops tasks (Modules 3, 4, 5)
 New integration
-Claude API
-Classification, scoring, drafting, brief generation
-Primary reasoning engine for Modules 3–6
 Groq API
-High-volume/low-latency extraction
-Already integrated by Modules 1 and 2; reused where latency matters
+Classification, scoring, drafting, brief generation, and high-volume/low-latency extraction
+Already integrated by Modules 1 and 2; reused as the primary reasoning engine for Modules 3–6 too (Anthropic Claude API was the original design, never integrated — see docs/gap_closure_plan.md Phase 4, Path A)
 6. Non-Functional Requirements
 6.1 Performance
 The full 12-task daily run shall complete within 30 minutes under normal load (fewer than 200 active leads/clients).
