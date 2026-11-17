@@ -9,8 +9,6 @@ venv
 **/*.pyc
 .pytest_cache
 .ruff_cache
-.claude
-CLAUDE.md
 
 # Deployment config (mounted / built separately, not app code)
 deploy
