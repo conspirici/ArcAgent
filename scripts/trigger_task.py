@@ -26,7 +26,7 @@ TASKS = {}
 
 
 def _register():
-    from backend import tasks
+    from backend.app.modules.orchestration import tasks
 
     TASKS["daily"] = ("Daily orchestration (07:00 UTC)", tasks.run_daily_orchestration)
     TASKS["calendar"] = ("Calendar watcher (every 30 min)", tasks.run_calendar_watcher)

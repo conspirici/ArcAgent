@@ -20,7 +20,7 @@ import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from backend.models import Base
+from backend.app.core.models import Base
 target_metadata = Base.metadata
 
 # Set the sqlalchemy.url from the environment if available

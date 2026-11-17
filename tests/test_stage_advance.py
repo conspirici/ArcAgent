@@ -3,8 +3,8 @@ only promotes New Referral -> Contacted on a genuine post-entry reply
 signal, and never touches any other stage."""
 from datetime import datetime, timedelta, timezone
 
-from backend.models import Lead
-from backend.clickup_service import advance_stage_from_activity
+from backend.app.core.models import Lead
+from backend.app.modules.pipeline.clickup import advance_stage_from_activity
 
 NOW = datetime.now(timezone.utc)
 

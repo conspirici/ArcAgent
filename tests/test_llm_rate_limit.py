@@ -1,5 +1,5 @@
 """Per-process fallback of the global Groq per-minute limiter."""
-from backend import llm_rate_limit as rl
+from backend.app.core import llm_rate_limit as rl
 
 
 def test_local_window_admits_up_to_limit(monkeypatch):

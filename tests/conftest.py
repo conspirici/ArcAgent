@@ -20,14 +20,14 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import sessionmaker
 
-from backend.models import Base
+from backend.app.core.models import Base
 
 
 def _test_database_url() -> str:
     override = os.getenv("TEST_DATABASE_URL")
     if override:
         return override
-    from backend.settings import settings
+    from backend.app.core.settings import settings
 
     url = make_url(settings.database_url)
     # str(url) masks the password as "***" (SQLAlchemy's default logging

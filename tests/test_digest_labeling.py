@@ -2,8 +2,8 @@
 is_urgent logic — CLIENT (tier-4/Expansion), LEAD (new_referral_stalled
 only), EMAIL_DRAFT (never urgent) — per SDD §7.2 of
 docs/orchestration_completion_plan.md."""
-from backend.digest_service import _label_alert
-from backend.models import Alert, Client, EmailAccount, EmailDraft, EmailMessage, Lead
+from backend.app.modules.notifications.digest import _label_alert
+from backend.app.core.models import Alert, Client, EmailAccount, EmailDraft, EmailMessage, Lead
 
 
 def test_client_tier_4_is_urgent(db_session):

@@ -3,8 +3,8 @@ CORS/OAuth depend on (backend/settings.py). Pure logic — no database."""
 import pytest
 from fastapi import HTTPException
 
-from backend import auth
-from backend.settings import Settings
+from backend.app.core import auth
+from backend.app.core.settings import Settings
 
 
 @pytest.fixture

@@ -108,8 +108,8 @@ npm run dev
 
 ### 4. Background worker (optional locally)
 ```bash
-celery -A backend.celery_app worker --loglevel=info
-celery -A backend.celery_app beat --loglevel=info
+celery -A backend.app.core.celery_app worker --loglevel=info
+celery -A backend.app.core.celery_app beat --loglevel=info
 ```
 Or run everything with `docker compose up --build`.
 

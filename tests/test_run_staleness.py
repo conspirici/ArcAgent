@@ -1,8 +1,8 @@
 """A Run whose process died mid-extraction must not lock its store forever."""
 from datetime import datetime, timedelta, timezone
 
-from backend import db
-from backend.models import Asset, Run
+from backend.app.modules.intelligence import repository as db
+from backend.app.core.models import Asset, Run
 
 
 def _asset(db_session):

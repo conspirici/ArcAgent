@@ -5,7 +5,7 @@ from datetime import datetime
 
 import openpyxl
 
-from backend.product_export import build_workbook, export_title, render_xlsx
+from backend.app.modules.intelligence.export import build_workbook, export_title, render_xlsx
 
 ASSET = {"id": 1, "name": "Allbirds", "url": "https://www.allbirds.com", "last_run_at": "2026-09-25T10:00:00+00:00"}
 

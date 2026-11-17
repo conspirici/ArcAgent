@@ -24,8 +24,8 @@ pip install -r requirements-dev.txt          # runtime (pinned) + test/lint tool
 python main.py                              # runs FastAPI on :8000 (uses main:app via uvicorn)
 alembic -c db/alembic.ini upgrade head       # apply DB migrations (the app never creates tables itself)
 alembic -c db/alembic.ini revision --autogenerate -m "message"   # new migration
-celery -A backend.celery_app worker --loglevel=info   # background task worker
-celery -A backend.celery_app beat --loglevel=info      # scheduled task trigger (daily/weekly jobs)
+celery -A backend.app.core.celery_app worker --loglevel=info   # background task worker
+celery -A backend.app.core.celery_app beat --loglevel=info      # scheduled task trigger (daily/weekly jobs)
 ```
 
 Frontend (run from `web/`):

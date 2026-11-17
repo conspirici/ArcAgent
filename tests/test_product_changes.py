@@ -1,9 +1,9 @@
 """Module 1 change detection: the diff rules (backend/product_changes.py)
 and their persistence through upsert_product / reconcile_missing_products
 (backend/db.py) against the test database."""
-from backend import db
-from backend.models import Asset, Product, ProductChange
-from backend.product_changes import diff_product, summarize_counts
+from backend.app.modules.intelligence import repository as db
+from backend.app.core.models import Asset, Product, ProductChange
+from backend.app.modules.intelligence.changes import diff_product, summarize_counts
 
 
 def _product(price=100.0, stock="in stock", offers=None, **extra):

@@ -2,8 +2,8 @@
 semantics (FR-3.16 / SDD §4 audit trail) — condition-met-first-time creates
 one Alert row, condition-met-again is a no-op, condition-clears resolves it.
 _create_task is monkeypatched so no real ClickUp HTTP call is ever made."""
-import backend.clickup_service as clickup_service
-from backend.models import Alert
+import backend.app.modules.pipeline.clickup as clickup_service
+from backend.app.core.models import Alert
 
 
 def _sync(db_session, existing, *, condition_met, entity_id=1):

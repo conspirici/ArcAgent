@@ -13,9 +13,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-import backend.clickup_service as clickup_service
-import backend.module2_service as module2_service
-from backend.models import Alert, EmailAccount, EmailDraft, EmailMessage
+import backend.app.modules.pipeline.clickup as clickup_service
+import backend.app.modules.email.service as module2_service
+from backend.app.core.models import Alert, EmailAccount, EmailDraft, EmailMessage
 
 NOW = datetime.now(timezone.utc)
 

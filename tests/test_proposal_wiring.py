@@ -5,8 +5,8 @@ unmodified), so this calls update_stage directly against the in-memory
 session rather than spinning up the app."""
 import pytest
 
-from backend.models import Lead, Proposal
-from backend.setup_api import StageUpdate, update_stage
+from backend.app.core.models import Lead, Proposal
+from backend.app.modules.pipeline.router import StageUpdate, update_stage
 
 
 def _make_lead(db_session, stage="Qualified"):

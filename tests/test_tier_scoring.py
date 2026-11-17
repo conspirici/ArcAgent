@@ -2,7 +2,7 @@
 FR-O.4's is_highest_priority()."""
 from types import SimpleNamespace
 
-from backend.tier_scoring import tier_for_score, is_highest_priority
+from backend.app.modules.pipeline.tier_scoring import tier_for_score, is_highest_priority
 
 
 def test_tier_for_score_boundaries():

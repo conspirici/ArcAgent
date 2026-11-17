@@ -110,7 +110,7 @@ services:
     # worker also drives the asyncio-based extraction pipeline internally,
     # so its own process count doesn't need to scale with cores the way a
     # pure-sync task worker's would.
-    command: celery -A backend.celery_app worker --loglevel=info --concurrency=2
+    command: celery -A backend.app.core.celery_app worker --loglevel=info --concurrency=2
     mem_limit: 3g
     cpus: 1.0
     env_file: .env
@@ -125,7 +125,7 @@ services:
     build: .
     container_name: arcagent-celery-beat
     restart: unless-stopped
-    command: celery -A backend.celery_app beat --loglevel=info
+    command: celery -A backend.app.core.celery_app beat --loglevel=info
     mem_limit: 256m
     cpus: 0.2
     env_file: .env

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from backend import extractor as ex
+from backend.app.modules.intelligence import extractor as ex
 
 FIXTURES = Path(__file__).parent / "fixtures" / "module1"
 
