@@ -90,3 +90,8 @@ inputs.txt
 
 # ─── Legacy ───────────────────────────────────────────────────────────────────
 legacy/
+
+# ─── AI assistant tooling (never commit) ─────────────────────────────────────
+CLAUDE.md
+CLAUDE.local.md
+.claude/

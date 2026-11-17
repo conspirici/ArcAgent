@@ -14,7 +14,7 @@ external credentials, live API access, or manual end-to-end testing are
 listed in §6 as explicitly out of scope for this plan (they're deployment
 steps, not coding work).
 
-Read `CLAUDE.md` first for repo layout/commands.
+Read `docs/ARCHITECTURE.md` first for repo layout/commands.
 
 ## 1. Audit summary (what's missing)
 
@@ -61,7 +61,7 @@ remain, plus two hygiene items:
 Not gaps, deliberately excluded from this plan: orphaned WIP code
 (`generic_api.py`, `agent_api.py`, dead frontend tabs, the broken
 `login/page.jsx`) predates the SRS/SDD and isn't required by either spec —
-see CLAUDE.md, which already documents these as intentionally unwired. Also
+see docs/ARCHITECTURE.md, which already documents these as intentionally unwired. Also
 excluded: anything needing a live external API call or a real DB to verify
 (§6).
 

@@ -8,7 +8,7 @@ module (5/6 are already built — see `docs/module5_dev_plan.md` /
 `docs/module6_dev_plan.md`). Written so any agent — with no other context
 than this file plus the repo — can implement any one phase independently.
 
-Read `CLAUDE.md` first for repo layout/commands. Read
+Read `docs/ARCHITECTURE.md` first for repo layout/commands. Read
 `docs/module3_status_and_plan.md` for the `Alert`/`thresholds` table
 conventions this plan reuses throughout — every new check below is a
 consumer of those two tables, not a new mechanism.

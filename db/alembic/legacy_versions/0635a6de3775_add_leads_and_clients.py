@@ -35,7 +35,7 @@ def upgrade() -> None:
     sa.UniqueConstraint('email')
     )
     # These tables belonged to the orphaned generic-scraper/agent WIP removed
-    # from the codebase (see CLAUDE.md) — they only exist on a DB that was
+    # from the codebase (see docs/ARCHITECTURE.md) — they only exist on a DB that was
     # migrated forward from before that cleanup. `IF EXISTS` keeps this
     # migration a no-op for them on a database built fresh from `upgrade head`.
     op.execute('DROP TABLE IF EXISTS generic_extracted_items')

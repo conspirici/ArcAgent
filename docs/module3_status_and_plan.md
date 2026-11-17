@@ -5,7 +5,7 @@ Produced by auditing the actual code against those two documents on 2026-09-18. 
 
 ## Summary
 
-Module 3 (Pipeline & Client Process Tracker) is substantially more implemented than `CLAUDE.md`'s "in progress" label suggests, but has real bugs, an undocumented third integration (Trello), no config-driven thresholds, and depends on Module 4 (New Lead Classification) and a Tier Scorer that don't exist at all. Module 2 → Module 3 communication is real for activity-tracking but does not close the loop the SRS describes for new-contact intake.
+Module 3 (Pipeline & Client Process Tracker) is substantially more implemented than `docs/ARCHITECTURE.md`'s "in progress" label suggests, but has real bugs, an undocumented third integration (Trello), no config-driven thresholds, and depends on Module 4 (New Lead Classification) and a Tier Scorer that don't exist at all. Module 2 → Module 3 communication is real for activity-tracking but does not close the loop the SRS describes for new-contact intake.
 
 ## What's implemented and correct
 
@@ -54,7 +54,7 @@ Module 3 (Pipeline & Client Process Tracker) is substantially more implemented t
 ### Phase A — fix what's silently broken (small, no schema risk)
 1. Fix `_queue_follow_up_draft` (`backend/clickup_service.py`): create a synthetic `EmailMessage` first, then a normal `EmailDraft` reply against it, instead of passing nonexistent fields.
 2. Add a `thresholds` table (Alembic migration, seeded with today's constants) and read it once per orchestration run instead of hard-coding `STEP_THRESHOLDS` / `LEAD_STALL_DAYS` / `NEW_REFERRAL_HOURS` / `PROPOSAL_SENT_DAYS` / `NEGOTIATION_DAYS` in `clickup_service.py`.
-3. Decide Trello's fate: either document it as a deliberate deviation (update `CLAUDE.md` + SRS §5) or remove `trello_service.py` calls from `setup_api.py` in favor of the spec'd ClickUp-only sync, since running both is redundant and undocumented.
+3. Decide Trello's fate: either document it as a deliberate deviation (update `docs/ARCHITECTURE.md` + SRS §5) or remove `trello_service.py` calls from `setup_api.py` in favor of the spec'd ClickUp-only sync, since running both is redundant and undocumented.
 
 ### Phase B — close the Module 2 seam
 4. On a `match_crm_entity` miss, trigger a minimal Module 4 stub: create a `Lead` (`stage=Contacted` if reply-to-outreach else `New Referral`, per FR-4.4) using the thread context already available in `record` inside `module2_service.py`.

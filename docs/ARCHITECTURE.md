@@ -1,6 +1,6 @@
-# CLAUDE.md
+# ArcAgent Architecture & Developer Guide
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Repo layout, commands, and architecture notes for working on ArcAgent.
 
 ## What this is
 

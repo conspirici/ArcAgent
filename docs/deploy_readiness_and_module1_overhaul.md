@@ -81,7 +81,7 @@ Phase 4 comes before Phase 3. Moving scraping out of the API fixes production pr
 **Archived** (2026-09-26, owner decision "not going to be used"):
 - `ai_engine/` moved to `archive/ai_engine/`.
 - `backend/goal_listener.py` and `backend/generic_extractor.py` moved to `archive/backend/`.
-- See `archive/README.md`. `README.md` and `CLAUDE.md` were updated to match.
+- See `archive/README.md`. `README.md` and `docs/ARCHITECTURE.md` were updated to match.
 
 ## 5. Phase 2: Database
 
@@ -309,7 +309,7 @@ It then sent the notification "www.allbirds.com: 2 price changes, 1 back in stoc
 **Modified**
 - Backend: `backend/auth.py`, `backend/settings.py`, `backend/db.py`, `backend/models.py`, `backend/module2_store.py`, `backend/module2_api.py`, `backend/extractor.py`, `backend/digest_service.py`, `main.py`
 - Frontend: `web/app/components/AuthProvider.jsx`, `web/app/intelligence/page.jsx`, `web/app/triage/page.jsx`, `web/app/setup/page.jsx`, `web/app/pipeline/page.jsx`, `web/app/deliverables/page.jsx`, `web/app/meetings/page.jsx`, `web/app/components/NotificationCenter.jsx`, `web/next.config.js`
-- Config and docs: `docker-compose.yml`, `.dockerignore`, `.gitignore`, `.env.example`, `requirements.txt`, `README.md`, `CLAUDE.md`
+- Config and docs: `docker-compose.yml`, `.dockerignore`, `.gitignore`, `.env.example`, `requirements.txt`, `README.md`, `docs/ARCHITECTURE.md`
 
 **Moved or removed**
 - `ai_engine/`, `backend/goal_listener.py` and `backend/generic_extractor.py` moved to `archive/`.

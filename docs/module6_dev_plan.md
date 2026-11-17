@@ -5,7 +5,7 @@ Companion to `docs/SRS_Operations_AI_Agent.txt` (FR-6.1–FR-6.4, NFR 6.1–6.5)
 task list, §6 Drive API integration). Written so any agent — with no other
 context than this file plus the repo — can implement Module 6 end to end.
 
-Read `CLAUDE.md` first for repo layout/commands. Read `docs/module5_dev_plan.md`
+Read `docs/ARCHITECTURE.md` first for repo layout/commands. Read `docs/module5_dev_plan.md`
 before starting — Module 6 reuses several of its patterns (service-account
 Google API auth via `google_sheets_service.py`, fail-soft LLM calls, dedup via
 a nullable "generated" timestamp column, documented beat-schedule divergences)

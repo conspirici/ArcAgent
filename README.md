@@ -61,7 +61,7 @@ ArcAgent/
 
 ## Modules
 
-All six modules are implemented. The SRS/SDD compliance audit is closed (see `docs/gap_closure_plan.md`).
+All six modules are implemented. The SRS/SDD compliance audit is closed (see `docs/gap_closure_plan.md`; developer guide in `docs/ARCHITECTURE.md`).
 
 | # | Module | Status | Description |
 |---|--------|--------|-------------|
@@ -73,13 +73,6 @@ All six modules are implemented. The SRS/SDD compliance audit is closed (see `do
 | 6 | **Deliverable Generator** | ✅ Implemented | Template-based client deliverables. |
 
 **Project status:** feature-complete. Remaining work is deployment hardening (backend restructure, scraping on a dedicated worker queue, production images, CI).
-
----|--------|--------|-------------|
-| 1 | **Competitor Intelligence** | ✅ Implemented | Swarm agents autonomously crawl e-commerce sites, extract pricing/stock data, and store historical trends in Postgres. Exportable via the UI. |
-| 2 | **Email Triage & Drafts** | ✅ Implemented | Scans connected inboxes, flags action items, generates high-confidence draft replies, and categorizes into Review/Send/Hold/Delete. |
-| 3 | **Pipeline & Client Tracker** | 🔨 Next Up | Tracks 8-stage sales pipelines and 7-step client processes. Flags overdue stages and auto-progresses accounts based on triggers. |
-| 4 | **Lead Scoring** | 📋 Planned | Auto-scores inbound leads using a 4-factor AI model to determine pipeline routing. |
-| 5 | **Brief Generator** | 📋 Planned | Integrates with Calendar to auto-generate pre-meeting context briefs. |
 
 ---
 

@@ -5,7 +5,7 @@ Companion to `docs/SRS_Operations_AI_Agent.txt` (FR-5.1–FR-5.5, NFR 6.1–6.5)
 task #10, §6 Calendar API integration). Written so any agent — with no other
 context than this file plus the repo — can implement Module 5 end to end.
 
-Read `CLAUDE.md` first for repo layout/commands. Read `docs/module4_dev_plan.md`
+Read `docs/ARCHITECTURE.md` first for repo layout/commands. Read `docs/module4_dev_plan.md`
 before starting — Module 5 reuses several of its patterns (fail-soft LLM calls,
 Alert-table audit rows, migration numbering) and this plan calls them out by
 reference instead of repeating them.
@@ -32,7 +32,7 @@ reference instead of repeating them.
   task #10 in SDD §5 (the 7-day-ahead pull), separate from the short-interval
   check.
 - `backend/celery_app.py`'s beat schedule already has a 30-min interval entry
-  wired to `run_calendar_watcher` (per `CLAUDE.md`'s "30-min calendar watcher
+  wired to `run_calendar_watcher` (per `docs/ARCHITECTURE.md`'s "30-min calendar watcher
   (stub, TODO)" note) — confirm this still points at the right task name when
   you implement it; do not add a second beat entry.
 - Gmail OAuth already exists end-to-end: `main.py` (`/api/email/oauth/start`,
@@ -158,7 +158,7 @@ Run `alembic -c db/alembic.ini upgrade head` against the dev DB and verify
 ## 4. Phase 2 — `backend/calendar_service.py` (new)
 
 Thin adapter, mirroring the structure of `backend/clickup_service.py` (one
-integration per file, per CLAUDE.md's architecture notes) and reusing
+integration per file, per docs/ARCHITECTURE.md's architecture notes) and reusing
 `module2_service.py`'s Gmail-credentials-rebuild pattern
 (`module2_service.py:780-820`) for the Calendar API client instead of
 duplicating it — extract a shared `_build_google_credentials(account)` helper
