@@ -15,6 +15,7 @@ from typing import Any
 from backend.logging_utils import get_logger
 from backend.module2_service import _groq_clients, _extract_json
 from backend.module2_store import check_and_increment_daily_llm_usage
+from backend.llm_rate_limit import acquire_groq_slot
 
 logger = get_logger("arcagent.module5.meeting_brief")
 
@@ -83,6 +84,7 @@ def _generate_talking_points(entity, stage_or_step: str | None, db_session) -> l
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[
@@ -209,6 +211,7 @@ def _extract_notes_action_items(message) -> list[str]:
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[

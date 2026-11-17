@@ -30,6 +30,7 @@ from typing import Any
 
 from backend.logging_utils import get_logger
 from backend.settings import settings
+from backend.llm_rate_limit import acquire_groq_slot
 
 logger = get_logger("arcagent.module6.deliverable_generator")
 
@@ -129,6 +130,7 @@ def _recent_activity_summary(client, db_session) -> str:
     for _, groq_client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = groq_client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[
@@ -399,6 +401,7 @@ def request_deliverable_changes(deliverable_id: int, instructions: str, db_sessi
     for _, groq_client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = groq_client.chat.completions.create(
                     model="openai/gpt-oss-120b",
                     messages=[

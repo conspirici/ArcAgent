@@ -53,6 +53,7 @@ from backend.module2_store import (
 )
 from backend.db import count_usage, log_usage
 from backend.notification_api import create_notification
+from backend.llm_rate_limit import acquire_groq_slot
 
 logger = get_logger("arcagent.module2")
 
@@ -329,6 +330,7 @@ def _call_groq_classification(record: EmailRecord) -> dict[str, Any] | None:
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[
@@ -358,6 +360,7 @@ def _call_groq_drafting(record: EmailRecord, summary: str, user_instructions: st
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[
@@ -658,6 +661,7 @@ def refine_draft_with_ai(draft_text: str, user_instructions: str) -> str | None:
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[

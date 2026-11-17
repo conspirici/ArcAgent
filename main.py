@@ -35,8 +35,10 @@ from backend.db import (
     get_asset,
     get_asset_by_url,
     get_run,
+    fail_stale_runs,
     has_active_run,
     init_db,
+    touch_run,
     list_assets,
     list_products,
     list_runs,
@@ -431,7 +433,6 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
         # extractor.RENDER_GATE, which every product pipeline funnels
         # through if it needs to render at all — that's what keeps RAM
         # bounded regardless of how high this number is.
-        import asyncio
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
         shared_crawler = SharedCrawler()
         extracted_count = 0
@@ -444,16 +445,21 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
             upsert_unverified_url(asset_id, product_url, reason=reason)
 
         processed_count = 0
+        last_heartbeat = asyncio.get_running_loop().time()
 
         async def extract_one(product_url: str) -> None:
             # Every attempt (saved, unverified or failed) advances the live
             # done/total progress shown in the web app.
-            nonlocal processed_count
+            nonlocal processed_count, last_heartbeat
             try:
                 await _extract_one(product_url)
             finally:
                 processed_count += 1
                 set_state(done=processed_count)
+                now = asyncio.get_running_loop().time()
+                if now - last_heartbeat >= 30:
+                    last_heartbeat = now
+                    touch_run(run_id)
                 await ws_manager.broadcast({
                     "type": "run_progress",
                     "asset_id": asset_id,
@@ -519,7 +525,6 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
         changed_count = changed_products + delisted_count
 
         # Step 4: Update records
-        from datetime import datetime
         summary = f"Extracted {extracted_count}/{discovered_count} products, {changed_count} changed"
         if discovery.truncated:
             summary += f" (store truncated at {discovered_count} products)"
@@ -561,8 +566,25 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
             "changed_count": changed_count,
         })
         return {"run_id": run_id, "discovered_count": discovered_count, "extracted_count": extracted_count, "changed_count": changed_count}
+    except asyncio.CancelledError:
+        # Shutdown/redeploy cancels in-flight runs. CancelledError is a
+        # BaseException, so the handler below never sees it — without this
+        # the Run row would stay 'running' and block the store until it
+        # goes stale.
+        try:
+            update_run(
+                run_id,
+                status="failed",
+                finished_at=datetime.utcnow().isoformat(timespec="seconds"),
+                error="Cancelled: server shut down mid-run",
+                message="Extraction interrupted",
+            )
+            update_asset(asset_id, last_status="FAILED", last_message="Interrupted by a server restart")
+            set_state(status="idle", phase="idle", message="Interrupted", url=url)
+        except Exception as exc:  # never mask the cancellation
+            log(f"Could not mark cancelled run {run_id} failed: {exc}", level="WARNING")
+        raise
     except Exception as exc:
-        from datetime import datetime
         update_asset(
             asset_id,
             last_run_at=datetime.utcnow().isoformat(timespec="seconds"),
@@ -638,6 +660,9 @@ async def retry_unverified_url(url_id: int) -> dict[str, Any]:
 async def startup_event() -> None:
     init_db()
     init_module2_store()
+    stale = fail_stale_runs()
+    if stale:
+        log(f"Marked {stale} interrupted extraction run(s) as failed", level="WARNING")
     log("Application startup complete")
 
 @app.on_event("shutdown")

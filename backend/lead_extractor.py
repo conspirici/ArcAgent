@@ -16,6 +16,7 @@ from typing import Any
 from backend.logging_utils import get_logger
 from backend.module2_service import EmailRecord, _extract_json, _groq_clients
 from backend.module2_store import check_and_increment_daily_llm_usage
+from backend.llm_rate_limit import acquire_groq_slot
 
 logger = get_logger("arcagent.module4.lead_extractor")
 
@@ -102,6 +103,7 @@ def extract(record: EmailRecord, *, is_reply: bool, own_display_name: str | None
     for _, client in _groq_clients():
         for attempt in range(2):
             try:
+                acquire_groq_slot()
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=[

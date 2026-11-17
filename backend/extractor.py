@@ -19,10 +19,11 @@ from groq import Groq
 
 from backend.db import count_usage, log_usage
 from backend.settings import settings
+from backend.llm_rate_limit import acquire_groq_slot
 
 USER_AGENT = "ArcAgent/1.0 (+https://localhost)"
 DEFAULT_MODEL = os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b")
-MAX_GROQ_PER_DAY = int(os.getenv("GROQ_MAX_CALLS_PER_DAY", "500"))
+MAX_GROQ_PER_DAY = settings.groq_max_calls_per_day
 
 # Real headless-browser renders are the one thing on a small (2 OCPU / 12GB)
 # box that can exhaust RAM outright, so they're capped separately and far
@@ -1271,6 +1272,7 @@ async def _extract_product(
 
     def _call_once() -> Any:
         log_usage("groq", model_name, asset_id=asset_id, product_url=url, kind="extract")
+        acquire_groq_slot()
         return client.chat.completions.create(
             model=model_name,
             messages=[

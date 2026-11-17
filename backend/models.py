@@ -44,6 +44,10 @@ class Run(Base):
     status = Column(String, nullable=False)
     started_at = Column(DateTime(timezone=True), nullable=False, default=_now)
     finished_at = Column(DateTime(timezone=True), nullable=True)
+    # Touched as a run makes progress; a 'running' row whose heartbeat is
+    # older than RUN_STALE_MINUTES belongs to a process that died (crash,
+    # OOM kill, redeploy) and no longer blocks new runs for its asset.
+    heartbeat_at = Column(DateTime(timezone=True), nullable=True)
     message = Column(Text, nullable=True)
     discovered_count = Column(Integer, nullable=False, default=0)
     extracted_count = Column(Integer, nullable=False, default=0)
@@ -51,6 +55,8 @@ class Run(Base):
     error = Column(Text, nullable=True)
 
     asset = relationship("Asset", back_populates="runs")
+
+    __table_args__ = (Index('ix_runs_asset_status', 'asset_id', 'status'),)
 
 class Product(Base):
     __tablename__ = 'products'

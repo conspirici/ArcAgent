@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import create_engine, select, delete, func
+from sqlalchemy import create_engine, select, delete, func, update
 from sqlalchemy.orm import sessionmaker, Session
 
 from backend.settings import settings
@@ -691,6 +692,7 @@ def create_run(run_id: str, kind: str, asset_id: int | None = None) -> dict[str,
                     kind=kind,
                     status="running",
                     started_at=now,
+                    heartbeat_at=now,
                     message=None
                 )
                 session.add(run)
@@ -721,6 +723,7 @@ def update_run(run_id: str, **fields: Any) -> dict[str, Any] | None:
                 if run:
                     for k, v in payload.items():
                         setattr(run, k, v)
+                    run.heartbeat_at = _utcnow_dt()
                     session.commit()
                     return _model_to_dict(run)
                 return None
@@ -749,16 +752,72 @@ def list_runs(limit: int = 20, asset_id: int | None = None) -> list[dict[str, An
         return [_model_to_dict(r) for r in runs if r]
 
 
-def has_active_run(asset_id: int) -> bool:
-    """True if a Run row for this asset is still status='running'.
+@contextmanager
+def _session_scope(session: Session | None):
+    """Yields the caller's session untouched, or a fresh one that is closed
+    afterwards."""
+    if session is not None:
+        yield session
+        return
+    with SessionLocal() as own:
+        yield own
+
+
+def touch_run(run_id: str, session: Session | None = None) -> None:
+    """Heartbeat: marks a running Run as still alive (see Run.heartbeat_at)."""
+    with _session_scope(session) as session:
+        session.execute(
+            update(Run).where(Run.id == run_id, Run.status == "running").values(heartbeat_at=_utcnow_dt())
+        )
+        session.commit()
+
+
+def _stale_cutoff() -> datetime:
+    return _utcnow_dt() - timedelta(minutes=settings.run_stale_minutes)
+
+
+def fail_stale_runs(asset_id: int | None = None, session: Session | None = None) -> int:
+    """Marks 'running' rows with no heartbeat for RUN_STALE_MINUTES as failed.
+
+    A run whose process died (crash, OOM kill, container redeploy) never
+    reaches its own failure handler, so without this its row would stay
+    'running' forever and has_active_run() would block every later run for
+    that store, the weekly monitor included. Returns how many were failed.
+    """
+    stmt = (
+        update(Run)
+        .where(
+            Run.status == "running",
+            func.coalesce(Run.heartbeat_at, Run.started_at) < _stale_cutoff(),
+        )
+        .values(
+            status="failed",
+            finished_at=_utcnow_dt(),
+            error="Run stopped responding (process exited before finishing)",
+            message="Extraction interrupted",
+        )
+    )
+    if asset_id is not None:
+        stmt = stmt.where(Run.asset_id == asset_id)
+    with _session_scope(session) as session:
+        result = session.execute(stmt)
+        session.commit()
+        return result.rowcount or 0
+
+
+def has_active_run(asset_id: int, session: Session | None = None) -> bool:
+    """True if a live Run row for this asset is still status='running'.
 
     Backed by the DB (not an in-memory set) so it also catches a race
     between a manually-triggered extraction and the Celery weekly monitor —
-    those run in separate processes and can't share in-memory state.
+    those run in separate processes and can't share in-memory state. Rows
+    whose heartbeat went stale are failed first, so a crashed run can't lock
+    its store out forever.
     """
-    with SessionLocal() as session:
+    fail_stale_runs(asset_id, session=session)
+    with _session_scope(session) as session:
         existing = session.scalars(
-            select(Run).where(Run.asset_id == asset_id, Run.status == "running")
+            select(Run.id).where(Run.asset_id == asset_id, Run.status == "running")
         ).first()
         return existing is not None
 

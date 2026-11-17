@@ -71,6 +71,10 @@ class Settings(BaseModel):
     # skipped for that run since unseen products can't be told apart from
     # removed ones).
     module1_max_products: int = 2000
+    # Module 1: a 'running' Run row whose heartbeat is older than this is
+    # treated as dead (its process crashed or was redeployed mid-run) and
+    # stops blocking new runs for that store.
+    run_stale_minutes: int = 15
 
     @field_validator(
         "groq_max_calls_per_minute",
@@ -80,6 +84,7 @@ class Settings(BaseModel):
         "monitor_day",
         "monitor_hour",
         "module1_max_products",
+        "run_stale_minutes",
         "module2_lookback_hours",
         "module2_auto_sync_hour",
         mode="before",
@@ -210,6 +215,7 @@ def load_settings() -> Settings:
         "monitor_day": os.getenv("MONITOR_DAY", "6"),
         "monitor_hour": os.getenv("MONITOR_HOUR", "8"),
         "module1_max_products": os.getenv("MODULE1_MAX_PRODUCTS", "2000"),
+        "run_stale_minutes": os.getenv("RUN_STALE_MINUTES", "15"),
         "clickup_api_key": os.getenv("CLICKUP_API_KEY"),
         "clickup_list_id": os.getenv("CLICKUP_LIST_ID"),
     }
