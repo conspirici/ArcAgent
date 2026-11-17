@@ -1,0 +1,31 @@
+# Tool configuration only (the app is not packaged).
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [
+    "archive",
+    "db/alembic/legacy_versions",
+    "backend/venv",
+    "backend/.venv",
+    "web",
+]
+
+[tool.ruff.lint]
+# Correctness only (pyflakes + syntax errors): undefined names, unused or
+# shadowed imports, etc. Style is not enforced.
+select = ["E9", "F"]
+ignore = [
+    "F541",  # f-string without placeholders: harmless
+    "F841",  # assigned-but-unused locals: common in WIP handlers, not bugs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"db/alembic/env.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

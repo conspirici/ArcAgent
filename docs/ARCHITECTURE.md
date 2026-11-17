@@ -1,79 +1,132 @@
 # ArcAgent Architecture & Developer Guide
 
-Repo layout, commands, and architecture notes for working on ArcAgent.
+Repo layout, commands, and architecture notes for working on ArcAgent. For production, see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## What this is
 
-ArcAgent is a full-stack AI operations platform: a FastAPI + PostgreSQL backend, and a Next.js dashboard. It replaces manual competitor-price monitoring and inbox triage with automated, human-in-the-loop workflows.
+ArcAgent is a full-stack AI operations platform: a FastAPI + PostgreSQL backend with Celery workers, and a Next.js dashboard. It replaces manual competitor-price monitoring and inbox triage with automated, human-in-the-loop workflows.
 
-Modules (per README):
-1. **Competitor Intelligence** (implemented) — crawls e-commerce sites, extracts pricing/stock, stores history.
-2. **Email Triage & Drafts** (implemented) — classifies inbound Gmail messages, drafts replies, routes to Review/Send/Hold/Delete.
-3. **Pipeline & Client Tracker** (implemented) — Leads/Clients CRM with staged pipelines (`setup_api.py`; UI at `/pipeline`, `/setup`); stage/step alert rules, stall/overdue detection, and ClickUp + Google Sheets sync all live in `clickup_service.py` / `google_sheets_service.py`.
-4. **New Lead Classification** (implemented) — `lead_intake.py` / `lead_extractor.py` auto-create Leads from unmatched inbound email and score/tier them (`tier_scoring.py`).
-5. **Meeting Brief Generator** (implemented) — `calendar_service.py` / `meeting_brief.py`; a short-interval Celery task (`run_calendar_watcher`, every 30 min) emails a brief before same-day meetings and scans post-meeting notes for follow-ups.
-6. **Deliverable Generator** (implemented) — `deliverable_generator.py` / `deliverable_templates/`.
+| # | Module | Code |
+|---|---|---|
+| 1 | Competitor Intelligence | `modules/intelligence/`: crawls stores, extracts price and stock, detects changes, exports |
+| 2 | Email Triage & Drafts | `modules/email/`: classifies Gmail, drafts replies, routes to Review/Send/Hold/Delete |
+| 3 | Pipeline & Client Tracker | `modules/pipeline/`: Leads/Clients CRM, stage alerts, ClickUp + Google Sheets sync, tier scoring |
+| 4 | New Lead Classification | `modules/leads/`: auto-creates and scores Leads from unmatched inbound email |
+| 5 | Meeting Brief Generator | `modules/meetings/`: pre-meeting briefs, post-meeting notes scan |
+| 6 | Deliverable Generator | `modules/deliverables/`: template-based client deliverables (`templates/`) |
 
-See `docs/gap_closure_plan.md` for the full SRS/SDD compliance audit (status: all closable gaps resolved as of 2026-09-19) and `docs/module{3,4,5,6}_*.md` / `docs/orchestration_completion_plan.md` for per-module design history.
+`docs/gap_closure_plan.md` holds the SRS/SDD compliance audit. `docs/module{3,4,5,6}_*.md` and `docs/orchestration_completion_plan.md` hold per-module design history.
 
 ## Commands
 
-Backend (run from repo root):
+Backend (from the repo root):
 ```bash
-pip install -r requirements-dev.txt          # runtime (pinned) + test/lint tools
-python main.py                              # runs FastAPI on :8000 (uses main:app via uvicorn)
-alembic -c db/alembic.ini upgrade head       # apply DB migrations (the app never creates tables itself)
-alembic -c db/alembic.ini revision --autogenerate -m "message"   # new migration
-celery -A backend.app.core.celery_app worker --loglevel=info   # background task worker
-celery -A backend.app.core.celery_app beat --loglevel=info      # scheduled task trigger (daily/weekly jobs)
+pip install -r requirements-dev.txt          # everything + pytest + ruff
+alembic -c db/alembic.ini upgrade head       # apply migrations (the app never creates tables)
+alembic -c db/alembic.ini revision --autogenerate -m "message"
+python main.py                               # API on :8000
+celery -A backend.app.core.celery_app worker -Q default --loglevel=info   # orchestration/email/CRM jobs
+celery -A backend.app.core.celery_app worker -Q browser --loglevel=info   # scrapes (needs `playwright install chromium`)
+celery -A backend.app.core.celery_app beat --loglevel=info                # schedules
+ruff check .                                 # lint (correctness rules, see pyproject.toml)
+python -m pytest                             # tests (need Postgres + Redis, see below)
 ```
+On Windows, add `--pool=solo` to the worker commands.
 
-Frontend (run from `web/`):
-```bash
-npm install
-npm run dev      # Next.js dev server on :3000
-npm run build
-npm start
-```
+Frontend (from `web/`): `npm install`, then `npm run dev` (:3000) or `npm run build`.
 
-Full stack via Docker (Postgres + Redis + API + Celery worker + beat):
-```bash
-docker compose up --build   # a one-off `migrate` service runs `alembic upgrade head` before api/worker/beat start
-```
+Full stack in Docker: `docker compose up --build` (Postgres, Redis, migrate, api, worker, worker-browser, beat).
 
-`tests/` holds a pytest suite covering core deterministic business logic (tier scoring, alert dedup, stage auto-advance, draft-audit labeling, digest urgency, proposal wiring — see `docs/gap_closure_plan.md` Phase 5). It requires a live Postgres reachable at `DATABASE_URL` (e.g. via `docker compose up`) — the suite provisions its own `arcagent_test` database on that same server and never touches real data (each test runs inside a rolled-back transaction). Run with `python -m pytest tests/ -v`. There is still no lint/format script wired up (black/isort/flake8 are in requirements-dev.txt but unconfigured).
+**Tests.** `tests/` needs a live Postgres at `DATABASE_URL`; the suite creates its own `arcagent_test` database and runs each test inside a rolled-back transaction. Tests that touch Redis skip themselves if `REDIS_URL` is unreachable. CI runs everything, including the Alembic chain, against real services (`.github/workflows/ci.yml`).
 
 ## Architecture
 
-### Backend request flow
-`main.py` is the FastAPI entrypoint. It mounts routers behind Firebase auth (`Depends(get_current_user)` from `backend/auth.py`, which verifies a Firebase ID token from the `Authorization: Bearer` header):
-- `backend/module2_api.py` (`/api/email/*`) — email triage (Module 2)
-- `backend/setup_api.py` (`/api/setup/contacts/*`) — Leads/Clients CRM (Module 3), despite the filename
-- `backend/notification_api.py` (`/api/notifications/*`)
-- Module 1 (competitor intelligence) routes are defined directly in `main.py` (`/api/assets`, `/api/extract`, etc.), not in a separate router.
+### Layout
+```
+main.py                     dev entrypoint (python main.py); production runs backend.app.main:app
+backend/app/
+  main.py                   create_app(): CORS, lifespan, router wiring (auth applied here)
+  core/                     cross-cutting infrastructure
+    settings.py             all env config as a pydantic Settings object
+    database.py             the one engine / SessionLocal / get_session / session_scope
+    models.py               single SQLAlchemy Base with every table
+    auth.py                 Firebase ID-token verification + sign-in allowlist
+    celery_app.py           Celery app, queues, routes, beat schedule
+    redis_client.py         shared sync/async Redis clients
+    runtime.py              Redis-backed run status, log feed, WebSocket event relay
+    llm_rate_limit.py       global Groq calls-per-minute budget
+  modules/<area>/           router.py (HTTP) → service.py (logic) → repository.py (data)
+    intelligence/           + extractor.py, changes.py, export.py, formatting.py, tasks.py
+    email/  pipeline/  leads/  meetings/  deliverables/  notifications/  orchestration/  system/
+db/alembic/                 migrations (only schema owner)
+deploy/                     Caddyfile, backup image, deploy.sh
+```
 
-The live UI pages are `web/app/{triage,intelligence,pipeline,setup}/page.jsx`, wired via `web/app/layout.jsx`'s sidebar nav. (Orphaned WIP that predated the SRS/SDD — `backend/generic_api.py`/`agent_api.py`, the dead frontend tabs `AITab.jsx`/`AgentTab.jsx`/`GenericScraperTab.jsx`/`SearchTab.jsx`, `intelligence/page_temp.jsx`, and the broken `login/page.jsx` — was deleted 2026-09-20; see git history if you need to resurrect any of it.)
+Not every module is split as cleanly as `intelligence/`. `pipeline/router.py` (the Leads/Clients CRM) still runs most of its queries inside its route handlers.
 
-Auth: Firebase Google popup sign-in, handled entirely client-side in `web/app/components/AuthProvider.jsx` (wraps the whole app in `layout.jsx`); `fetchWithAuth()` there attaches the Firebase ID token to API calls. There is no separate email/password login page. Gmail OAuth is a second, independent mechanism: server-side Google OAuth2 flow for reading/sending email (both halves in `backend/module2_api.py`: the authenticated `/api/email/oauth/url` returns Google's consent URL for the frontend to navigate to, and the public `/auth/google/callback` — mounted without the auth dependency via `public_router` — accepts only states issued by it), storing tokens against an `EmailAccount` row.
+### Requests and auth
+`backend/app/main.py` mounts every router. Everything except four routes requires `Depends(get_current_user)`, which verifies a Firebase ID token from `Authorization: Bearer`. The four public routes are `/health`, `/api/health`, `/` and Google's `/auth/google/callback`. The WebSocket `/ws/intelligence` authenticates itself through `?token=`. `tests/test_route_auth.py` calls every route without a token and fails if any non-public route answers anything but 401.
+
+Route handlers that only do synchronous work (SQLAlchemy, Groq, Google APIs) are plain `def`, so FastAPI runs them in its threadpool. Only handlers that genuinely await something are `async def`.
+
+Sign-in is Firebase's Google popup, handled client-side in `web/app/components/AuthProvider.jsx`; `fetchWithAuth()` attaches the ID token. Gmail OAuth is separate and server-side (`modules/email/router.py`):
+- `/api/email/oauth/url` returns the consent URL and stores the PKCE verifier in Redis under the OAuth `state` (10-minute TTL).
+- The public callback accepts only a state it can GETDEL from Redis, so each state works once. The callback can land on any API process.
+
+### Processes and queues
+| Process | Runs |
+|---|---|
+| API (uvicorn, several workers) | HTTP + WebSocket. Never launches a browser. |
+| `worker` (`-Q default`) | `orchestration.*` tasks: daily orchestration (07:00), calendar watcher (30 min), hold reminders (hourly), weekly status reports. |
+| `worker-browser` (`-Q browser`) | `intelligence.*` tasks: store extraction, unverified retries, weekly product monitor (Sun 03:00), browser health check. |
+| `beat` | The schedule in `core/celery_app.py`. |
+
+Scrape endpoints (`POST /api/assets/{id}/extract`, `/api/extract`, and `POST /api/assets` with `scrape_now`) enqueue `intelligence.extract_asset` and return at once.
+
+The two retry endpoints behave differently:
+- **Single retry** waits up to 85 s for its result (under Cloudflare's 100 s proxy limit), then answers `queued`.
+- **Retry-all** returns immediately. Its summary arrives as a `retry_all_finished` event.
+
+Cross-process state lives in Redis (`core/runtime.py`):
+- **Live run status** (`/api/status`) and the **recent log feed** (`/api/logs`).
+- **Progress events.** Workers call `publish_event()`. Each API process relays the `arcagent:intelligence:events` channel to its own `/ws/intelligence` sockets.
+- If Redis is down, these degrade to process-local fallbacks rather than failing a scrape.
+
+Runs can't lock a store forever:
+- A `Run` row heartbeats (`heartbeat_at`) as it progresses.
+- `has_active_run()` fails rows that have been stale for `RUN_STALE_MINUTES`.
+- A cancelled run (shutdown) marks itself failed.
+- API startup and worker startup both sweep stale rows.
+
+Celery uses `acks_late` with `prefetch=1`, so a worker killed mid-task re-queues it.
 
 ### Data layer
-- `backend/models.py` — single SQLAlchemy `Base` with all tables across modules: Module 1 (`Asset`, `Product`, `Run`, `ProductSnapshot`, `UnverifiedUrl`, `UsageLog`), Module 2 (`CrmEntity`, `EmailAccount`, `EmailMessage`, `EmailDraft`, `EmailActionItem`, `EmailTriageRun`, `EmailProcessed`, `LlmDailyUsage`, `Notification`), Modules 3–6 (`Lead`, `Client`, `Alert`, `Proposal`, `Deliverable`, `Meeting`, `Threshold`, `OrchestrationRun`).
-- `backend/db.py` — Module 1 data-access functions (session-per-call pattern via `SessionLocal()`, a global `threading.RLock()` around writes). Module 2 has its own store in `backend/module2_store.py`; Module 2 business logic lives in `backend/module2_service.py` (email classification, drafting, Gmail sync) separate from `module2_api.py` (routes).
-- Migrations: Alembic is the only schema owner (no `create_all` at startup), config at `db/alembic.ini`, scripts in `db/alembic/versions/`. The chain starts from a squashed baseline (`b7d3f1a9c2e4_baseline.py`, reusing the old head's ID so existing DBs need no stamp); the pre-squash history is kept in `db/alembic/legacy_versions/` for reference only. `backend/db.py` owns the single engine/`SessionLocal` for the process — import it, don't create another engine. `DATABASE_URL` (Postgres) is read from `.env`; `backend/settings.py` centralizes all env config as a pydantic `Settings` object (`from backend.settings import settings`).
+- **`core/models.py`** holds every table:
+  - Module 1: `Asset`, `Product`, `ProductChange`, `Run`, `ProductSnapshot`, `UnverifiedUrl`, `UsageLog`
+  - Module 2: `CrmEntity`, `EmailAccount`, `EmailMessage`, `EmailDraft`, `EmailActionItem`, `EmailTriageRun`, `EmailProcessed`, `LlmDailyUsage`, `Notification`
+  - Modules 3–6: `Lead`, `Client`, `Alert`, `Proposal`, `Deliverable`, `Meeting`, `Threshold`, `OrchestrationRun`
+- **`core/database.py`** owns the single engine. Import `SessionLocal` / `get_session` from it; never create another engine.
+- **Repository functions** take an optional `session=` so they can join a caller's transaction (tests do this).
+- **Module 1 writes are safe across processes without a process lock.** Assets and unverified URLs use `INSERT … ON CONFLICT DO UPDATE`. Products are read with `SELECT … FOR UPDATE` (the change diff needs the previous values) and created with `INSERT … ON CONFLICT DO NOTHING`.
+- **Migrations:** Alembic (`db/alembic.ini`, `db/alembic/versions/`). The chain starts at a squashed baseline (`b7d3f1a9c2e4`); `db/alembic/legacy_versions/` is reference only.
 
-### Background jobs
-`backend/celery_app.py` defines the Celery app (Redis broker/backend) and a beat schedule: daily orchestration (07:00 — the full 12-task SDD §5 sequence: email scan, pipeline stage auto-advance, ClickUp overdue-task sync, tier re-score, dormant check, draft audit, calendar meeting prep, Google Sheets CRM export, digest delivery), a 30-min calendar watcher (`run_calendar_watcher` — meeting briefs + post-meeting notes scan, fully implemented, not a stub), an hourly hold-reminders check, a weekly (Sunday 03:00) product monitor, and a weekly (Monday 06:00) client status report. Task implementations are in `backend/tasks.py`, which imports `main.run_extraction_for_asset` locally to avoid a circular import.
-
-Integration services live at the repo root of `backend/`: `clickup_service.py`, `google_sheets_service.py`, `calendar_service.py`, `deliverable_generator.py`. (A third, undocumented Trello sync previously lived in `setup_api.py` — removed as a scope divergence from the SRS/SDD, which spec ClickUp + Google Sheets only; its unused `TRELLO_*` env vars were removed 2026-09-20.)
-
-### Extraction
-- `backend/extractor.py` — Module 1's extraction path used by `main.py` (`discover_products`, `extract_product`), built on `crawl4ai`/Groq. Tiers, cheapest first: Shopify `/products.json` → JSON-LD (handles `@graph`, `ProductGroup`, `priceSpecification`) from a plain fetch → browser render → Groq LLM. A result is only saved as a Product if it has a priced offer (`result_has_price`); LLM output must also pass `is_product_page` and have its prices found verbatim on the page, otherwise the URL goes to Unverified (`NoProductDataError`). A product's identity is the discovered URL, never a URL read from the page. Discovery prefers product sitemaps and is capped by `MODULE1_MAX_PRODUCTS` (a truncated run skips delisting).
-- `backend/product_changes.py` — Module 1 change detection (pure diff rules: price, stock, discount, variants, new, delisted, relisted). `db.upsert_product` persists diffs as `ProductChange` rows; `db.reconcile_missing_products` delists products a complete run no longer finds (refusing mass delistings). Surfaced via `/api/changes`, `/api/products/{id}/history`, a per-run `PRODUCT_CHANGES` notification, the daily digest, and the Intelligence page's Changes tab. Tests: `tests/test_module1_extraction.py` (incl. a real WooCommerce fixture in `tests/fixtures/module1/`) and `tests/test_product_changes.py`.
-- `backend/product_export.py` — Module 1 export: one pure `build_workbook()` (Summary / Products / Variants sheets) rendered to .xlsx (`GET /api/export/products.xlsx[?asset_id=]`) or uploaded via Drive with conversion to a native Google Sheet in the connected Gmail account's "ArcAgent - Competitor Exports" folder (`POST /api/export/products/google-sheet`; latest link stored on `Asset.last_sheet_url`). Scraped text is always written as a string, never a formula. Tests: `tests/test_product_export.py`.
-- `archive/` — reference-only code, never imported or deployed: the abandoned `ai_engine/` swarm framework plus `goal_listener.py` / `generic_extractor.py` (see `archive/README.md`). Don't build on it.
+### Extraction (Module 1)
+- **`extractor.py`** (`discover_products`, `extract_product`) tries tiers cheapest first: Shopify `/products.json` → JSON-LD from a plain fetch → browser render → Groq LLM.
+  - A product is saved only if it has a priced offer.
+  - LLM output must also pass `is_product_page` and have its prices found verbatim on the page; otherwise the URL goes to Unverified.
+  - Product identity is the discovered URL.
+  - Discovery is capped by `MODULE1_MAX_PRODUCTS`; a truncated run skips delisting.
+  - Renders are capped across all processes by a Redis semaphore (`MAX_CONCURRENT_RENDERS`).
+- **`changes.py`** holds the pure diff rules: price, stock, discount, variants, new, delisted, relisted. `repository.upsert_product` persists them as `ProductChange` rows, and `reconcile_missing_products` delists products a complete run no longer finds (it refuses mass delistings).
+- **`export.py`** builds one pure `build_workbook()` and renders it as .xlsx or as a Google Sheet in the connected Gmail account's Drive.
+- **Groq budget.** Every Groq call in the codebase first calls `core/llm_rate_limit.acquire_groq_slot()`: one `GROQ_MAX_CALLS_PER_MINUTE` budget for all processes (a Redis fixed window, falling back to a per-process limit).
+- **`archive/`** is reference-only code, never imported or deployed.
 
 ### Frontend
-Next.js App Router (`web/app/`), no `src/` dir. `layout.jsx` renders the shared shell (sidebar nav, `AuthProvider`, `ToastProvider`, `NotificationCenter`) around whichever route is active; routes map 1:1 to modules (`/triage`, `/intelligence`, `/pipeline`, `/setup`). Styling is plain CSS (`globals.css`) plus inline styles, not a component/utility framework. `web/app/firebase.js` is the Firebase client init.
+Next.js App Router (`web/app/`). `layout.jsx` renders the shell (sidebar, `AuthProvider`, `ToastProvider`, `NotificationCenter`); there is one route per module area. Styling is plain CSS (`globals.css`). Live scrape progress comes from `/ws/intelligence` (`components/ActivityProvider.jsx`).
 
 ### Config & secrets
-`config/` holds gitignored credential files referenced by `.env` (Firebase service account, Gmail OAuth client secret/token); it is excluded from the Docker image and mounted at runtime (see `config/README.md`). Deployment target: `web/` on Vercel (`NEXT_PUBLIC_API_BASE_URL`, see `web/.env.example`; all frontend API calls go through `fetchWithAuth('/api/...')`, which resolves against it via `web/app/apiConfig.js`), backend via docker-compose on an Oracle ARM64 VM behind Caddy + Cloudflare. Backend public URLs, CORS and the sign-in allowlist (`ALLOWED_EMAILS` / `ALLOWED_EMAIL_DOMAINS`, enforced in `backend/auth.py`) are all settings. `.env.example` documents every environment variable grouped by module — copy it to `.env` and fill in per-module credentials only for the modules you're touching (Groq key for Modules 1/2, Gmail OAuth for Module 2, Firebase for auth).
+- **`config/`** holds the gitignored credential files referenced by `.env`. They are excluded from images and mounted at runtime (writable by uid 10001).
+- **`.env.example`** documents every variable.
+- **Hosting:** `web/` deploys to Vercel (`NEXT_PUBLIC_API_BASE_URL`); the backend runs from `compose.prod.yml` on an Oracle arm64 VM behind Caddy and Cloudflare (see [DEPLOYMENT.md](DEPLOYMENT.md)).
+- **Settings, not code:** public URLs, CORS and the sign-in allowlist (`ALLOWED_EMAILS` / `ALLOWED_EMAIL_DOMAINS`).

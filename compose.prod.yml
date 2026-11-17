@@ -1,0 +1,171 @@
+# Production stack for the Oracle Ampere A1 VM (arm64, 2 OCPU / 12 GB).
+#
+#   cd /opt/arcagent
+#   docker compose -f compose.prod.yml pull
+#   docker compose -f compose.prod.yml up -d --remove-orphans
+#
+# Images are built and pushed by .github/workflows/deploy.yml; IMAGE_TAG pins
+# a release (defaults to the latest main build). See docs/DEPLOYMENT.md.
+#
+# Memory limits total ~8.5 GB, leaving headroom for the OS and page cache.
+# They are a backstop; the real concurrency caps (MAX_CONCURRENT_RENDERS,
+# MAX_CONCURRENT_EXTRACTIONS, GROQ_MAX_CALLS_PER_MINUTE) live in .env.
+
+name: arcagent
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-arcagent}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-arcagent}
+  REDIS_URL: redis://redis:6379/0
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-app: &app
+  image: ${IMAGE_REGISTRY:-ghcr.io/conspirici}/arcagent-api:${IMAGE_TAG:-main}
+  restart: unless-stopped
+  env_file: .env
+  environment: *app-env
+  volumes:
+    - ./config:/app/config
+  depends_on: &app-deps
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+  networks: [backend]
+  logging: *logging
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: 0.75
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-arcagent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-arcagent}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 320m
+    cpus: 0.25
+    # noeviction: Redis holds the Celery queues; evicting a key could drop a job.
+    command: redis-server --save 60 1 --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --loglevel warning
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+    logging: *logging
+
+  migrate:
+    <<: *app
+    healthcheck: {disable: true}
+    command: alembic -c db/alembic.ini upgrade head
+    restart: "no"
+    volumes: []
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    mem_limit: 1g
+    cpus: 0.6
+    # Not published on the host: only Caddy reaches it.
+    expose: ["8000"]
+    networks: [backend, edge]
+
+  worker:
+    <<: *app
+    healthcheck: {disable: true}  # the image's HTTP check is for the api only
+    command: celery -A backend.app.core.celery_app worker -Q default --concurrency 2 --hostname default@%h --loglevel info
+    mem_limit: 1g
+    cpus: 0.5
+
+  worker-browser:
+    <<: *app
+    image: ${IMAGE_REGISTRY:-ghcr.io/conspirici}/arcagent-browser:${IMAGE_TAG:-main}
+    mem_limit: 3g
+    cpus: 1.0
+    shm_size: 1g
+    # Let an in-flight scrape finish on redeploy (acks_late re-queues it if
+    # it's killed anyway, and the run's heartbeat goes stale).
+    stop_grace_period: 2m
+
+  beat:
+    <<: *app
+    healthcheck: {disable: true}
+    command: celery -A backend.app.core.celery_app beat --loglevel info --schedule /tmp/celerybeat-schedule
+    mem_limit: 256m
+    cpus: 0.1
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in .env}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/caddy/certs:/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+    networks: [edge]
+    logging: *logging
+
+  # Nightly pg_dump to local disk + OCI Object Storage (S3-compatible API).
+  backup:
+    build: ./deploy/backup
+    image: arcagent-backup:local
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.25
+    env_file: .env
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-arcagent}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-arcagent}
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    logging: *logging
+
+networks:
+  # Workers need outbound internet (Groq, Google, scraped stores), so neither
+  # network is `internal`; nothing on `backend` is published on the host.
+  backend:
+  edge:
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

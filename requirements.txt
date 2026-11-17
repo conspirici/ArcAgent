@@ -1,34 +1,4 @@
-# Runtime dependencies for the API, Celery worker and beat images.
-# Pinned to the versions verified in the Docker image (Python 3.12): unpinned
-# installs have already diverged (e.g. FastAPI 0.131 vs 0.141 register
-# routers differently). Bump deliberately, then rebuild and run the tests.
-# Dev/test tools live in requirements-dev.txt.
-
-# Web API
-fastapi==0.141.1
-uvicorn[standard]==0.53.0
-python-multipart==0.0.32
-pydantic==2.13.5
-python-dotenv==1.2.3
-httpx==0.28.1
-
-# Data layer
-sqlalchemy==2.0.54
-alembic==1.20.0
-psycopg2-binary==2.9.13
-
-# Background jobs
-celery==5.6.3
-redis==8.1.0
-
-# Auth + Google integrations (Gmail, Calendar, Drive, Sheets)
-firebase-admin==7.6.0
-google-api-python-client==2.200.0
-google-auth-httplib2==0.4.2
-google-auth-oauthlib==1.4.1
-
-# LLM + extraction (Module 1 / 2)
-groq==1.7.0
-crawl4ai==0.9.3
-playwright==1.63.0
-openpyxl==3.1.5  # Module 1 .xlsx / Google Sheets export
+# Everything, for local development (API and both workers in one venv).
+# Docker images install requirements-api.txt (slim: API, worker, beat) or
+# requirements-browser.txt (worker-browser). Dev/test tools: requirements-dev.txt.
+-r requirements-browser.txt

@@ -1,0 +1,6 @@
+# Extra dependencies of the worker-browser image (Competitor Intelligence
+# scraping, Celery queue `browser`), installed on top of the slim set.
+-r requirements-api.txt
+
+crawl4ai==0.9.3
+playwright==1.63.0

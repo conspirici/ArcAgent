@@ -27,25 +27,29 @@ At its core, a **FastAPI & PostgreSQL** backend (with Celery workers for schedul
 
 ## System Architecture
 
-The codebase has been meticulously structured into a multi-package, enterprise-ready repository:
-
 ```text
 ArcAgent/
-├── backend/            # FastAPI REST API
-│   ├── models.py          # SQLAlchemy ORM definitions
-│   ├── db.py              # Engine/session + Module 1 data access
-│   ├── tasks.py           # Celery tasks (daily orchestration, watchers)
-│   ├── *_api.py           # Route handlers (email, setup/CRM, notifications)
-│   └── *_service.py       # Integrations (ClickUp, Sheets, Calendar, digest)
-├── web/                # Next.js Frontend App
-│   ├── app/               # App Router pages and layouts
-│   └── components/        # Reusable UI components
-├── db/                 # Alembic database migrations
-├── config/             # Secure credentials (gitignored)
-├── tests/              # pytest suite (needs Postgres)
-├── docs/               # SRS, SDD, per-module plans, gap-closure audit
-└── archive/            # Reference-only code, not used or deployed
+├── backend/app/
+│   ├── main.py            # FastAPI app factory: CORS, lifespan, routers
+│   ├── core/              # settings, database, models, auth, Celery, Redis runtime state
+│   └── modules/           # one package per area: router → service → repository
+│       ├── intelligence/     # Module 1 (+ extractor, change detection, export, Celery tasks)
+│       ├── email/            # Module 2
+│       ├── pipeline/ leads/ meetings/ deliverables/   # Modules 3–6
+│       └── notifications/ orchestration/ system/
+├── web/                   # Next.js dashboard (Vercel)
+├── db/                    # Alembic migrations
+├── deploy/                # Caddyfile, backup image, deploy script
+├── tests/                 # pytest suite (Postgres + Redis)
+├── docs/                  # ARCHITECTURE, DEPLOYMENT, SRS/SDD, module plans
+└── archive/               # reference-only code, not used or deployed
 ```
+
+Two images are built from one `Dockerfile`:
+- a slim **api** image, used by the API, the default Celery worker, beat and migrations;
+- a **browser** image with Playwright Chromium, used by the scraping worker on the `browser` queue.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ### The Tech Stack
 
@@ -54,7 +58,8 @@ ArcAgent/
 | **Frontend** | Next.js (App Router), React, plain CSS | Human-in-the-loop dashboard. |
 | **Backend API** | FastAPI, Pydantic, Firebase Auth | REST layer, validation, auth. |
 | **Database** | PostgreSQL, SQLAlchemy, Alembic | ACID-compliant relational data storage and schema migrations. |
-| **Jobs** | Celery + Redis | Scheduled orchestration and background extraction. |
+| **Jobs** | Celery + Redis | Scheduled orchestration; scraping on a dedicated browser queue; shared runtime state. |
+| **Deploy** | Docker (arm64), Caddy, Cloudflare, GitHub Actions → GHCR | CI on every PR, automatic deploys from `main`, nightly backups to OCI Object Storage. |
 | **Inference** | Groq API, Llama 3.3 70B | High-speed LLM inference for classification, drafting, and extraction. |
 
 ---
@@ -72,7 +77,7 @@ All six modules are implemented. The SRS/SDD compliance audit is closed (see `do
 | 5 | **Meeting Brief Generator** | ✅ Implemented | Pre-meeting briefs and post-meeting follow-up scans via Google Calendar. |
 | 6 | **Deliverable Generator** | ✅ Implemented | Template-based client deliverables. |
 
-**Project status:** feature-complete. Remaining work is deployment hardening (backend restructure, scraping on a dedicated worker queue, production images, CI).
+**Project status:** feature-complete, with production deployment set up: backend restructure, a scraping worker queue, arm64 images, CI/CD and backups (see `docs/DEPLOYMENT.md`).
 
 ---
 
@@ -106,16 +111,19 @@ npm run dev
 ```
 *Dashboard runs on `http://localhost:3000`*
 
-### 4. Background worker (optional locally)
+### 4. Background workers (optional locally)
 ```bash
-celery -A backend.app.core.celery_app worker --loglevel=info
-celery -A backend.app.core.celery_app beat --loglevel=info
+celery -A backend.app.core.celery_app worker -Q default --loglevel=info   # jobs
+celery -A backend.app.core.celery_app worker -Q browser --loglevel=info   # scrapes (playwright install chromium)
+celery -A backend.app.core.celery_app beat --loglevel=info                # schedules
 ```
+Scrapes started from the UI run on the `browser` worker, so start it (plus Redis) to use Competitor Intelligence locally.
 Or run everything with `docker compose up --build`.
 
 ### 5. Tests
 ```bash
-python -m pytest tests/ -v   # requires Postgres at DATABASE_URL
+ruff check .
+python -m pytest             # requires Postgres at DATABASE_URL (and Redis for some tests)
 ```
 
 ### 6. Configurations

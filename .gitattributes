@@ -1,0 +1,6 @@
+# Files executed or parsed inside Linux containers must keep LF endings,
+# even when checked out on Windows (core.autocrlf).
+*.sh        text eol=lf
+Caddyfile   text eol=lf
+Dockerfile  text eol=lf
+*.yml       text eol=lf

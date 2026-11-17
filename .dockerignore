@@ -4,11 +4,19 @@
 .venv
 venv
 **/venv
+**/.venv
 **/__pycache__
 **/*.pyc
 .pytest_cache
 .ruff_cache
 .claude
+CLAUDE.md
+
+# Deployment config (mounted / built separately, not app code)
+deploy
+docker
+compose*.yml
+docker-compose*.yml
 
 # Secrets: never baked into an image. config/ is mounted at runtime
 # (see docker-compose.yml) and .env is passed via env_file.

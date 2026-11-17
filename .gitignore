@@ -91,6 +91,11 @@ inputs.txt
 # ─── Legacy ───────────────────────────────────────────────────────────────────
 legacy/
 
+# ─── Deployment secrets & data ───────────────────────────────────────────────
+deploy/caddy/certs/*
+!deploy/caddy/certs/.gitkeep
+backups/
+
 # ─── AI assistant tooling (never commit) ─────────────────────────────────────
 CLAUDE.md
 CLAUDE.local.md
