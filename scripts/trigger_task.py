@@ -26,12 +26,13 @@ TASKS = {}
 
 
 def _register():
+    from backend.app.modules.intelligence import tasks as intelligence_tasks
     from backend.app.modules.orchestration import tasks
 
     TASKS["daily"] = ("Daily orchestration (07:00 UTC)", tasks.run_daily_orchestration)
     TASKS["calendar"] = ("Calendar watcher (every 30 min)", tasks.run_calendar_watcher)
     TASKS["hold_reminders"] = ("Hold reminders (hourly)", tasks.check_hold_reminders)
-    TASKS["weekly_monitor"] = ("Weekly competitor monitor (Sun 03:00 UTC)", tasks.run_weekly_product_monitor)
+    TASKS["weekly_monitor"] = ("Weekly competitor monitor (Sun 03:00 UTC)", intelligence_tasks.run_weekly_product_monitor)
     TASKS["weekly_status"] = ("Weekly status reports (Mon 06:00 UTC)", tasks.run_weekly_status_reports)
 
 

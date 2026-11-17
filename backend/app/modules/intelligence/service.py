@@ -9,7 +9,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from backend.app.core.runtime import log, set_state, ws_manager
+from backend.app.core.runtime import log, publish_event, set_state
 from backend.app.modules.intelligence.formatting import product_row
 from backend.app.modules.intelligence.repository import (
     create_run,
@@ -100,7 +100,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
         total=None,
         done=0,
     )
-    await ws_manager.broadcast({
+    publish_event({
         "type": "run_started",
         "asset_id": asset_id,
         "asset_name": asset.get("name"),
@@ -144,7 +144,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
             total=discovered_count,
             done=0,
         )
-        await ws_manager.broadcast({
+        publish_event({
             "type": "run_progress",
             "asset_id": asset_id,
             "run_id": run_id,
@@ -189,7 +189,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
                 if now - last_heartbeat >= 30:
                     last_heartbeat = now
                     touch_run(run_id)
-                await ws_manager.broadcast({
+                publish_event({
                     "type": "run_progress",
                     "asset_id": asset_id,
                     "run_id": run_id,
@@ -225,7 +225,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
                 extracted_count += 1
                 if saved.get("changes"):
                     changed_products += 1
-                await ws_manager.broadcast({
+                publish_event({
                     "type": "product",
                     "asset_id": asset_id,
                     "run_id": run_id,
@@ -284,7 +284,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
             url=url,
         )
         log(f"Completed {kind} for {asset.get('name') or url}: {summary}")
-        await ws_manager.broadcast({
+        publish_event({
             "type": "run_finished",
             "asset_id": asset_id,
             "asset_name": asset.get("name"),
@@ -330,7 +330,7 @@ async def run_extraction_for_asset(asset_id: int, *, kind: str = "extract") -> d
         set_state(status="idle", phase="idle", message=f"Failed: {exc}", url=url)
         log(f"{kind.title()} failed for {asset.get('name') or url}: {exc}", level="WARNING")
         _notify_run_failed(asset)
-        await ws_manager.broadcast({
+        publish_event({
             "type": "run_finished",
             "asset_id": asset_id,
             "asset_name": asset.get("name"),
@@ -370,7 +370,7 @@ async def retry_unverified_url(url_id: int) -> dict[str, Any]:
             )
             delete_unverified_url(url_id)
             asset_name = (get_asset(row["asset_id"]) or {}).get("name")
-            await ws_manager.broadcast({
+            publish_event({
                 "type": "product",
                 "asset_id": row["asset_id"],
                 "product": product_row(saved, asset_name),
@@ -383,3 +383,25 @@ async def retry_unverified_url(url_id: int) -> dict[str, Any]:
         from backend.app.modules.intelligence.repository import upsert_unverified_url
         upsert_unverified_url(row["asset_id"], row["url"], reason=str(exc))
         return {"ok": True, "status": "still_unverified", "reason": str(exc)}
+
+
+async def retry_all_unverified_urls(asset_id: int) -> dict[str, Any]:
+    """Retries every Unverified URL of one store, MAX_CONCURRENT_EXTRACTIONS
+    at a time. Runs on the browser worker (intelligence.retry_all_unverified)."""
+    from backend.app.modules.intelligence.extractor import MAX_CONCURRENT_EXTRACTIONS
+    from backend.app.modules.intelligence.repository import list_unverified_urls
+
+    rows = list_unverified_urls(asset_id)
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
+
+    async def _retry_one(url_id: int) -> str:
+        async with semaphore:
+            result = await retry_unverified_url(url_id)
+            return result["status"]
+
+    statuses = await asyncio.gather(*(_retry_one(row["id"]) for row in rows), return_exceptions=True)
+    extracted = sum(1 for s in statuses if s == "extracted")
+    summary = {"ok": True, "extracted": extracted, "still_unverified": len(rows) - extracted}
+    log(f"Retried {len(rows)} unverified URL(s) for asset {asset_id}: {extracted} extracted")
+    publish_event({"type": "retry_all_finished", "asset_id": asset_id, **summary})
+    return summary

@@ -2,12 +2,11 @@
 import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from backend.app.core.database import get_session
-from backend.app.core.models import Client, Deliverable, Lead, Meeting
+from backend.app.core.models import Client, Lead, Meeting
 
 # Kept under /api/setup for frontend compatibility.
 router = APIRouter(prefix="/api/setup", tags=["meetings"])

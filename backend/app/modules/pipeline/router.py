@@ -416,7 +416,6 @@ def update_step(contact_id: str, body: StepUpdate, db: Session = Depends(get_ses
 @router.get("/{contact_id}/meetings")
 def list_contact_meetings(contact_id: str, db: Session = Depends(get_session)):
     """Module 5 (FR-5.1-5.5), read-only: this entity's calendar meetings."""
-    from backend.app.core.models import Meeting
 
     if contact_id.startswith("L-"):
         entity_type, entity_id = "LEAD", int(contact_id[2:])
@@ -476,7 +475,6 @@ def list_contact_proposals(contact_id: str, db: Session = Depends(get_session)):
 def list_contact_deliverables(contact_id: str, db: Session = Depends(get_session)):
     """Module 6 (FR-6.1-6.4), read-only: this client's generated deliverables.
     Unlike alerts/meetings, deliverables aren't polymorphic — always a Client."""
-    from backend.app.core.models import Deliverable
 
     if not contact_id.startswith("C-"):
         raise HTTPException(status_code=400, detail="Deliverables are only available for Clients (C-)")

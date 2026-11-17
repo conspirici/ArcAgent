@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
+import json
 import os
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Depends
+from fastapi import APIRouter, HTTPException, Query, Depends
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -15,30 +15,30 @@ from google_auth_oauthlib.flow import Flow
 
 from backend.app.modules.email.service import (
     EmailRecord,
-    delete_crm_entity,
-    get_crm_entity,
     import_email_batch,
-    list_crm_entities,
-    list_email_accounts,
-    list_email_action_items,
-    list_email_drafts,
-    list_email_messages,
-    list_email_triage_runs,
     match_crm_entity,
     push_draft_to_gmail,
     retriage_messages,
     send_gmail_draft,
     sync_gmail_account,
     process_incoming_email,
-    update_email_action_item,
     update_email_draft,
     update_email_message_status,
-    upsert_crm_entity,
     upsert_email_draft,
     upsert_email_message,
     set_email_action_items,
 )
 from backend.app.modules.email.repository import (
+    delete_crm_entity,
+    get_crm_entity,
+    list_crm_entities,
+    list_email_accounts,
+    list_email_action_items,
+    list_email_drafts,
+    list_email_messages,
+    list_email_triage_runs,
+    update_email_action_item,
+    upsert_crm_entity,
     get_email_account,
     get_email_draft,
     get_email_message,
@@ -301,11 +301,8 @@ def sync_account(account_id: int, payload: EmailSyncRequest) -> dict[str, Any]:
         result = sync_gmail_account(account_id, limit=payload.limit, lookback_hours=payload.lookback_hours)
     except Exception as exc:
         if "invalid_grant" in str(exc):
-            from backend.app.core.database import SessionLocal
-            from backend.app.modules.intelligence.repository import update_email_account
             # Mark account as disconnected
-            with SessionLocal() as db:
-                update_email_account(db, account_id, active=False)
+            update_email_account(account_id, active=False)
             raise HTTPException(status_code=401, detail="Google authentication expired. Please re-connect your Gmail account.")
         # The raw exception (Google API errors, stack details) is for the
         # logs, not the person clicking Sync.
@@ -523,40 +520,26 @@ def get_runs(account_id: int | None = None, limit: int = Query(default=20, ge=1,
 
 # ─── OAuth Flow ──────────────────────────────────────────────────────────────
 
-import time as _time
+# Pending Gmail OAuth handshakes live in Redis (not process memory), so the
+# callback may land on any API worker process. Only the PKCE code_verifier is
+# kept: the Flow itself is rebuilt from the client secret in the callback.
+_OAUTH_KEY = "arcagent:oauth:gmail:{state}"
+_OAUTH_TTL_SECONDS = 600
 
-class _TTLDict:
-    """Simple dict with automatic expiration of entries."""
-    def __init__(self, ttl_seconds: int = 600):
-        self._data: dict = {}
-        self._ttl = ttl_seconds
 
-    def __setitem__(self, key, value):
-        self._cleanup()
-        self._data[key] = (value, _time.time())
+def _save_oauth_state(state: str, code_verifier: str | None) -> None:
+    from backend.app.core.redis_client import get_redis
 
-    def __getitem__(self, key):
-        self._cleanup()
-        return self._data[key][0]
+    get_redis().set(_OAUTH_KEY.format(state=state), json.dumps({"code_verifier": code_verifier}), ex=_OAUTH_TTL_SECONDS)
 
-    def get(self, key, default=None):
-        self._cleanup()
-        entry = self._data.get(key)
-        return entry[0] if entry else default
 
-    def pop(self, key, *args):
-        entry = self._data.pop(key, None)
-        return entry[0] if entry else (args[0] if args else None)
+def _pop_oauth_state(state: str) -> dict | None:
+    """One-time use: GETDEL, so a replayed callback is rejected."""
+    from backend.app.core.redis_client import get_redis
 
-    def _cleanup(self):
-        now = _time.time()
-        expired = [k for k, (_, ts) in self._data.items() if now - ts > self._ttl]
-        for k in expired:
-            del self._data[k]
+    raw = get_redis().getdel(_OAUTH_KEY.format(state=state))
+    return json.loads(raw) if raw else None
 
-# In-process, so the API must run as a single worker process until this moves
-# to Redis (the callback can land on a different process than /oauth/url).
-OAUTH_SESSIONS = _TTLDict(ttl_seconds=600)  # Auto-expire after 10 minutes
 
 GMAIL_OAUTH_SCOPES = [
     'https://www.googleapis.com/auth/gmail.readonly',
@@ -602,7 +585,7 @@ def oauth_url() -> dict[str, Any]:
     Google redirecting the browser) and trusts only states issued here."""
     flow = _gmail_oauth_flow()
     auth_url, state = flow.authorization_url(prompt="consent", access_type="offline", include_granted_scopes='true')
-    OAUTH_SESSIONS[state] = flow
+    _save_oauth_state(state, getattr(flow, "code_verifier", None))
     return {"ok": True, "url": auth_url}
 
 
@@ -616,10 +599,12 @@ def auth_google_callback(code: str, state: str) -> RedirectResponse:
     from googleapiclient.discovery import build
     from backend.app.core.settings import settings
 
-    flow = OAUTH_SESSIONS.pop(state, None)
-    if not flow:
+    pending = _pop_oauth_state(state)
+    if pending is None:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
 
+    flow = _gmail_oauth_flow()
+    flow.code_verifier = pending.get("code_verifier")
     flow.fetch_token(code=code)
     creds = flow.credentials
 

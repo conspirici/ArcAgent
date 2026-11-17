@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.app.core.database import get_session
-from backend.app.core.models import Client, Deliverable, Lead, Meeting
+from backend.app.core.models import Client, Deliverable
 
 # Kept under /api/setup for frontend compatibility.
 router = APIRouter(prefix="/api/setup", tags=["deliverables"])

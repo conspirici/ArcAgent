@@ -2,21 +2,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import sqlite3
 import json
 import math
-import os
 import re
 import textwrap
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from email import policy
 from email.message import EmailMessage
-from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
-from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
 
 from groq import Groq
 
@@ -25,33 +19,21 @@ from backend.app.core.settings import settings
 from backend.app.modules.email.repository import (
     _now,
     create_email_triage_run,
-    delete_crm_entity,
-    get_crm_entity,
     get_email_account,
     get_email_draft,
     get_email_message,
-    get_email_overview,
-    list_crm_entities,
-    list_email_accounts,
-    list_email_action_items,
-    list_email_drafts,
-    list_email_messages,
-    list_email_triage_runs,
     match_crm_entity,
     set_email_action_items,
     update_email_account,
-    update_email_action_item,
     update_email_draft,
     update_email_message_status,
     update_email_triage_run,
-    upsert_crm_entity,
     upsert_email_draft,
     upsert_email_message,
     is_email_processed,
     mark_email_processed,
     check_and_increment_daily_llm_usage,
 )
-from backend.app.modules.intelligence.repository import count_usage, log_usage
 from backend.app.modules.notifications.service import create_notification
 from backend.app.core.llm_rate_limit import acquire_groq_slot
 

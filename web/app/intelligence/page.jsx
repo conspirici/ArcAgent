@@ -322,8 +322,15 @@ export default function IntelligencePage() {
       // end of a run, so refresh them quietly here.
       fetchProducts(selectedStoreIdRef.current, true);
       fetchChanges(selectedStoreIdRef.current);
+    } else if (msg.type === 'retry_all_finished') {
+      // Retry-all runs in the background on the scraping worker.
+      showToast(
+        `Retried all: ${msg.extracted || 0} extracted, ${msg.still_unverified || 0} still failed`,
+        msg.extracted > 0 ? 'success' : 'error',
+      );
+      fetchProducts(selectedStoreIdRef.current, true);
     }
-  }), [subscribe, markFresh, fetchStores, fetchProducts, fetchChanges]);
+  }), [subscribe, markFresh, fetchStores, fetchProducts, fetchChanges, showToast]);
 
   const handleAddStore = async (e, scrapeNow = false) => {
     e.preventDefault();
@@ -454,6 +461,10 @@ export default function IntelligencePage() {
       if (data.status === 'extracted') {
         setAllUnverified(prev => prev.filter(u => u.id !== id));
         showToast('Product extracted successfully!', 'success');
+      } else if (data.status === 'queued') {
+        // Slow page: still retrying on the worker; the product (if found)
+        // arrives over the live feed.
+        showToast('Still working on this page. It will appear here if it succeeds.', 'success', { sound: false });
       } else {
         setAllUnverified(prev => prev.map(u => (u.id === id ? { ...u, reason: data.reason } : u)));
         showToast('Still could not extract this page', 'error');
@@ -475,10 +486,9 @@ export default function IntelligencePage() {
       const results = await Promise.all(assetIds.map(id =>
         fetchWithAuth(`/api/assets/${id}/unverified/retry-all`, { method: 'POST' }).then(r => r.json())
       ));
-      const extracted = results.reduce((sum, r) => sum + (r.extracted || 0), 0);
-      const stillFailed = results.reduce((sum, r) => sum + (r.still_unverified || 0), 0);
-      showToast(`Retried all: ${extracted} extracted, ${stillFailed} still failed`, extracted > 0 ? 'success' : 'error');
-      await fetchProducts(selectedStoreId, true);
+      const queued = results.reduce((sum, r) => sum + (r.queued || 0), 0);
+      // Runs in the background; a summary toast arrives with retry_all_finished.
+      showToast(`Retrying ${queued} page${queued === 1 ? '' : 's'} in the background`, 'success', { sound: false });
     } catch (err) {
       showToast(friendlyError(err, "Couldn't retry those pages."), 'error');
     } finally {

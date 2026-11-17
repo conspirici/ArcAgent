@@ -13,7 +13,7 @@ Alert row was lost (e.g. a DB restore) while the ClickUp task still exists.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 import httpx
 

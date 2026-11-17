@@ -3,14 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Iterable
 
-from sqlalchemy import select, update, delete, or_, func, desc
+from sqlalchemy import select, delete, func, desc
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
-from backend.app.core.settings import settings
 from backend.app.core.models import (
     CrmEntity, EmailAccount, EmailMessage, EmailDraft, EmailActionItem,
     EmailTriageRun, EmailProcessed, LlmDailyUsage

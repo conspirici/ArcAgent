@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.core.auth import get_current_user
 from backend.app.core.logging_utils import configure_logging
-from backend.app.core.runtime import BACKGROUND_TASKS, log
+from backend.app.core.runtime import log, ws_manager
 from backend.app.core.settings import settings
 from backend.app.modules.deliverables.router import router as deliverables_router
 from backend.app.modules.email.repository import init_module2_store
@@ -45,12 +45,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stale = fail_stale_runs()
     if stale:
         log(f"Marked {stale} interrupted extraction run(s) as failed", level="WARNING")
+    # Scrapes run on the browser worker; their progress events reach this
+    # process's WebSocket clients through Redis pub/sub.
+    relay = asyncio.create_task(ws_manager.relay_events(), name="intelligence-event-relay")
     log("Application startup complete")
     yield
-    for task in list(BACKGROUND_TASKS):
-        task.cancel()
-    if BACKGROUND_TASKS:
-        await asyncio.gather(*BACKGROUND_TASKS, return_exceptions=True)
+    relay.cancel()
+    await asyncio.gather(relay, return_exceptions=True)
     log("Application shutdown complete")
 
 

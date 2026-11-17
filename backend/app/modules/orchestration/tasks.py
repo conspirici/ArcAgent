@@ -173,7 +173,7 @@ def _notify_daily_results(results: dict) -> None:
     )
 
 
-@celery_app.task
+@celery_app.task(name="orchestration.run_daily_orchestration")
 def run_daily_orchestration():
     """
     Executes the SDD §5 / FR-O.1 daily orchestration sequence, in the fixed
@@ -271,7 +271,7 @@ def run_daily_orchestration():
     run_task("draft_audit", audit_stale_drafts)
 
     # 9. E-commerce monitor run — implemented, but scheduled weekly (Sunday 03:00,
-    #    backend.app.modules.orchestration.tasks.run_weekly_product_monitor) rather than daily as FR-O.1
+    #    backend.app.modules.intelligence.tasks.run_weekly_product_monitor) rather than daily as FR-O.1
     #    specifies. Flagged divergence, not changed here — the monitor cadence is
     #    a product decision, not something to silently alter from this task list.
     results["ecommerce_monitor"] = {
@@ -363,7 +363,7 @@ def run_daily_orchestration():
 
     return results
 
-@celery_app.task
+@celery_app.task(name="orchestration.run_calendar_watcher")
 def run_calendar_watcher():
     """
     FR-5.2: short-interval check for same-day meetings — finds events
@@ -460,7 +460,7 @@ def run_calendar_watcher():
     finally:
         session.close()
 
-@celery_app.task
+@celery_app.task(name="orchestration.run_weekly_status_reports")
 def run_weekly_status_reports():
     """
     FR-6.4: generates a weekly status report for every active (non-paused)
@@ -496,7 +496,7 @@ def run_weekly_status_reports():
         )
 
 
-@celery_app.task
+@celery_app.task(name="orchestration.check_hold_reminders")
 def check_hold_reminders():
     from backend.app.core.database import get_session
     from backend.app.core.models import EmailMessage
@@ -524,39 +524,3 @@ def check_hold_reminders():
         
     session.commit()
     logger.info(f"Generated {len(held_emails)} hold reminders.")
-
-@celery_app.task
-def run_weekly_product_monitor():
-    """
-    Weekly monitor of all enabled assets.
-    """
-    import asyncio
-    from backend.app.modules.intelligence.repository import list_assets
-
-    from backend.app.modules.intelligence.service import run_extraction_for_asset
-
-    logger.info("Running weekly product monitor")
-    assets = [a for a in list_assets() if a.get("monitor_enabled")]
-
-    async def _run_all() -> None:
-        # Bounds how many *assets* get monitored at once. Actual browser
-        # launches are separately capped process-wide by
-        # extractor.RENDER_SEMAPHORE — this just stops every enabled asset
-        # from starting its discovery/extraction pipeline in the same
-        # instant, which is what the previous fire-and-forget
-        # asyncio.ensure_future() loop did with no supervision or bound at
-        # all (a failure in one asset's task was also silently lost, since
-        # nothing ever awaited it).
-        gate = asyncio.Semaphore(2)
-
-        async def _run_one(asset: dict) -> None:
-            async with gate:
-                logger.info(f"Starting monitor for asset {asset.get('name') or asset['url']}")
-                try:
-                    await run_extraction_for_asset(asset["id"], kind="monitor")
-                except Exception as exc:
-                    logger.error(f"Error monitoring asset {asset['id']}: {exc}")
-
-        await asyncio.gather(*(_run_one(asset) for asset in assets))
-
-    asyncio.run(_run_all())

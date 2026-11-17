@@ -3,7 +3,6 @@ row on the three stage transitions that map onto its columns. setup_api's
 route functions are plain callables (FastAPI's decorator returns them
 unmodified), so this calls update_stage directly against the in-memory
 session rather than spinning up the app."""
-import pytest
 
 from backend.app.core.models import Lead, Proposal
 from backend.app.modules.pipeline.router import StageUpdate, update_stage

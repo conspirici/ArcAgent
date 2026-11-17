@@ -1,5 +1,4 @@
 import datetime
-from typing import Optional, Any
 from sqlalchemy import (
     Column, Integer, String, Boolean, Float, Text, JSON, DateTime, ForeignKey, UniqueConstraint, Index
 )

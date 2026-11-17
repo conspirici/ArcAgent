@@ -1,16 +1,17 @@
 """Competitor Intelligence (Module 1) HTTP + WebSocket routes."""
 from __future__ import annotations
 
-import asyncio
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from celery.exceptions import TimeoutError as CeleryTimeoutError
 from fastapi.responses import Response
 
 from backend.app.core.auth import get_current_user_ws
-from backend.app.core.runtime import log, schedule_background, ws_manager
+from backend.app.core.runtime import log, ws_manager
+from backend.app.modules.intelligence import tasks as intelligence_tasks
 from backend.app.modules.intelligence.formatting import asset_row, csv_bytes, offers_csv_bytes, product_row
 from backend.app.modules.intelligence.repository import (
     delete_asset,
@@ -25,7 +26,9 @@ from backend.app.modules.intelligence.repository import (
     upsert_asset,
 )
 from backend.app.modules.intelligence.schemas import AssetCreate, AssetUpdate
-from backend.app.modules.intelligence.service import retry_unverified_url, run_extraction_for_asset
+
+# Under Cloudflare's 100 s proxy timeout, with margin.
+RETRY_WAIT_SECONDS = 85
 
 # Mounted behind Firebase auth in backend.app.main.
 router = APIRouter(tags=["intelligence"])
@@ -52,7 +55,7 @@ def api_assets() -> dict[str, Any]:
 
 
 @router.post("/api/assets")
-async def api_create_asset(payload: AssetCreate) -> dict[str, Any]:
+def api_create_asset(payload: AssetCreate) -> dict[str, Any]:
     asset = upsert_asset(
         payload.url,
         name=payload.name,
@@ -61,7 +64,7 @@ async def api_create_asset(payload: AssetCreate) -> dict[str, Any]:
     )
     log(f"Asset added: {asset.get('name') or asset.get('url')}")
     if payload.scrape_now:
-        schedule_background(run_extraction_for_asset(asset["id"], kind="extract"))
+        intelligence_tasks.extract_asset.delay(asset["id"], "extract")
     return {"ok": True, "asset": asset_row(asset)}
 
 
@@ -100,32 +103,35 @@ def api_delete_unverified(url_id: int) -> dict[str, Any]:
 
 
 @router.post("/api/unverified/{url_id}/retry")
-async def api_retry_unverified(url_id: int) -> dict[str, Any]:
-    return await retry_unverified_url(url_id)
+def api_retry_unverified(url_id: int) -> dict[str, Any]:
+    """Retries one Unverified URL on the browser worker and waits for the
+    verdict — but only up to RETRY_WAIT_SECONDS, safely under Cloudflare's
+    100 s proxy timeout. A slower retry keeps running; its product (if any)
+    still reaches the page over /ws/intelligence."""
+    from backend.app.modules.intelligence.repository import get_unverified_url
+
+    if not get_unverified_url(url_id):
+        raise HTTPException(status_code=404, detail="Unverified URL not found")
+    result = intelligence_tasks.retry_unverified.delay(url_id)
+    try:
+        return result.get(timeout=RETRY_WAIT_SECONDS)
+    except CeleryTimeoutError:
+        return {"ok": True, "status": "queued"}
 
 
 @router.post("/api/assets/{asset_id}/unverified/retry-all")
-async def api_retry_all_unverified(asset_id: int) -> dict[str, Any]:
+def api_retry_all_unverified(asset_id: int) -> dict[str, Any]:
+    """Queues a retry of every Unverified URL for the store and returns at
+    once (a big store can take minutes); results stream over the WebSocket."""
     from backend.app.modules.intelligence.repository import list_unverified_urls
-    asset = get_asset(asset_id)
-    if not asset:
+
+    if not get_asset(asset_id):
         raise HTTPException(status_code=404, detail="Asset not found")
-    rows = list_unverified_urls(asset_id)
-    if not rows:
-        return {"ok": True, "extracted": 0, "still_unverified": 0}
+    count = len(list_unverified_urls(asset_id))
+    if count:
+        intelligence_tasks.retry_all_unverified.delay(asset_id)
+    return {"ok": True, "queued": count}
 
-    from backend.app.modules.intelligence.extractor import MAX_CONCURRENT_EXTRACTIONS
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
-
-    async def _retry_one(url_id: int) -> str:
-        async with semaphore:
-            result = await retry_unverified_url(url_id)
-            return result["status"]
-
-    statuses = await asyncio.gather(*(_retry_one(row["id"]) for row in rows), return_exceptions=True)
-    extracted = sum(1 for s in statuses if s == "extracted")
-    still_unverified = len(rows) - extracted
-    return {"ok": True, "extracted": extracted, "still_unverified": still_unverified}
 
 @router.get("/api/assets/{asset_id}/products")
 def api_asset_products(asset_id: int) -> dict[str, Any]:
@@ -181,13 +187,13 @@ def api_asset_runs(asset_id: int) -> dict[str, Any]:
 
 
 @router.post("/api/assets/{asset_id}/extract")
-async def api_extract_asset(asset_id: int) -> dict[str, Any]:
+def api_extract_asset(asset_id: int) -> dict[str, Any]:
     asset = get_asset(asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
     if has_active_run(asset_id):
         raise HTTPException(status_code=409, detail="An extraction is already running for this store")
-    schedule_background(run_extraction_for_asset(asset_id, kind="extract"))
+    intelligence_tasks.extract_asset.delay(asset_id, "extract")
     return {"ok": True, "message": "Extraction started"}
 
 
@@ -274,14 +280,14 @@ def api_export_products_google_sheet(asset_id: int | None = None) -> dict[str, A
 
 
 @router.post("/api/extract")
-async def api_quick_extract(payload: dict[str, Any]) -> dict[str, Any]:
+def api_quick_extract(payload: dict[str, Any]) -> dict[str, Any]:
     url = str(payload.get("url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
     asset = get_asset_by_url(url)
     if not asset:
         asset = upsert_asset(url, name=payload.get("name"))
-    schedule_background(run_extraction_for_asset(asset["id"], kind="extract"))
+    intelligence_tasks.extract_asset.delay(asset["id"], "extract")
     return {"ok": True, "asset": asset_row(asset), "message": "Extraction started"}
 
 
